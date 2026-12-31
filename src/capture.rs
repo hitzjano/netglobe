@@ -92,11 +92,12 @@ impl Capture {
                     #[cfg(target_os = "linux")]
                     let id = u64::from(info.inode);
                     #[cfg(not(target_os = "linux"))]
-                    let id = crate::udp::id(pid.unwrap_or(0), u.local_port);
+                    let id = crate::udp::id(pid.unwrap_or(0), u.local_port, u.local_addr.is_ipv6());
                     // Windows can have several sockets of one process on the same port, so there may be several peers.
-                    let found = udp_peers.get(&id).cloned().unwrap_or_default();
-                    let peers: Vec<_> =
-                        if found.is_empty() { vec![None] } else { found.into_iter().map(Some).collect() };
+                    let peers = match udp_peers.get(&id) {
+                        Some(peers) => peers.iter().copied().map(Some).collect(),
+                        None => vec![None],
+                    };
                     for remote in peers {
                         let key = Key {
                             transport: Transport::Udp,

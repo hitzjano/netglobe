@@ -273,7 +273,7 @@ mod tests {
     fn contains(polygons: &[Polygon], lon: f64, lat: f64) -> bool {
         let p = project(lon, lat);
         polygons.iter().filter(|g| g.bounds.contains(p)).any(|g| {
-            g.triangles.chunks_exact(3).any(|t| {
+            g.triangles.as_chunks::<3>().0.iter().any(|t| {
                 let [a, b, c] = [0, 1, 2].map(|i| g.points[t[i] as usize]);
                 let side = |a: Pos2, b: Pos2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
                 let s = [side(a, b), side(b, c), side(c, a)];
@@ -312,7 +312,7 @@ mod tests {
             assert!(mesh.vertices.iter().all(|v| limit.contains(v.pos)));
 
             let image = rasterize(map.polygons(view), frame).unwrap();
-            assert_eq!(image.size(), [900, 700]);
+            assert_eq!(image.resolution(), [900, 700]);
             for (lon, lat, color) in [(7.9, 47.0, LAND), (9.5, 47.5, LAND), (3.0, 56.5, OCEAN), (-30.0, 45.0, OCEAN)] {
                 let at = view.to_screen(rect, project(lon, lat));
                 if rect.shrink(1.0).contains(at) {

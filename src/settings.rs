@@ -24,7 +24,8 @@ pub struct Settings {
     pub color_by: ColorBy,
     pub show_local: bool,
     pub show_unknown_peers: bool,
-    pub animate: bool,
+    /// `None`: only with a graphics card.
+    pub animate: Option<bool>,
 }
 
 impl Default for Settings {
@@ -35,7 +36,7 @@ impl Default for Settings {
             color_by: ColorBy::Protocol,
             show_local: false,
             show_unknown_peers: true,
-            animate: true,
+            animate: None,
         }
     }
 }

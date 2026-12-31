@@ -29,6 +29,7 @@ const ENTRIES: &[Entry] = {
     const STEAM: Option<(&str, u32)> = Some(("steam", 5120));
     const SPOTIFY: Option<(&str, u32)> = Some(("spotify", 6033));
     const DISCORD: Option<(&str, u32)> = Some(("discord", 7340));
+    #[allow(clippy::too_many_arguments)] // keeps the table below readable
     const fn e(program: Option<(&'static str, u32)>, transport: Transport, ip: &'static str, port: u16, city: &'static str, country: &'static str, position: (f64, f64), network: &'static str, count: u16, period: u64) -> Entry {
         Entry { program, transport, ip, port, city, country, position, network, count, period }
     }
@@ -82,7 +83,7 @@ pub fn sockets(second: u64) -> Vec<Socket> {
                 },
                 pid: e.program.map(|p| p.1),
                 state: match e.transport {
-                    Transport::Tcp if e.period != 0 && phase % e.period == 0 => State::Opening,
+                    Transport::Tcp if e.period != 0 && phase.is_multiple_of(e.period) => State::Opening,
                     Transport::Tcp => State::Open,
                     Transport::Udp => State::Stateless,
                 },

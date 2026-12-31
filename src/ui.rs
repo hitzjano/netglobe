@@ -62,6 +62,8 @@ impl Picker {
 
 pub struct App {
     demo: bool,
+    /// There is no graphics card, the processor draws everything.
+    software_rendering: bool,
     shared: Arc<Shared>,
     settings: Settings,
     home: Option<Home>,
@@ -95,6 +97,7 @@ impl App {
         let no_database = || crate::settings::data_dir().and_then(|d| GeoDb::open(&d)).is_none();
         Self {
             demo,
+            software_rendering: software_rendering(cc),
             shared,
             picker: home.is_none().then(Picker::new),
             ask_database: !demo && !settings.database_declined && no_database(),
@@ -194,6 +197,10 @@ impl App {
         }
     }
 
+    fn animate(&self) -> bool {
+        self.settings.animate.unwrap_or(!self.software_rendering)
+    }
+
     fn toggle_pause(&mut self) {
         self.paused_at = if self.paused_at.is_some() { None } else { Some(Instant::now()) };
         self.shared.paused.store(self.paused_at.is_some(), Relaxed);
@@ -285,7 +292,16 @@ impl App {
         let before = self.settings.clone();
         ui.checkbox(&mut self.settings.show_local, "Show local network in the list");
         ui.checkbox(&mut self.settings.show_unknown_peers, "Show UDP with hidden destination");
-        ui.checkbox(&mut self.settings.animate, "Animate arcs");
+        let mut animate = self.animate();
+        let checkbox = ui.checkbox(&mut animate, "Animate arcs");
+        if self.software_rendering {
+            checkbox.clone().on_hover_text(
+                "This computer draws without a graphics card, so the animation needs a lot of processor time.",
+            );
+        }
+        if checkbox.changed() {
+            self.settings.animate = Some(animate);
+        }
         if before != self.settings {
             self.save();
         }
@@ -675,8 +691,8 @@ impl App {
 
         // Without focus the picture stands still, which saves most of the CPU time.
         let focused = ui.input(|i| i.focused);
-        let moving = self.settings.animate && focused && self.paused_at.is_none();
-        let time = if self.settings.animate { ui.input(|i| i.time) } else { 0.0 };
+        let moving = self.animate() && focused && self.paused_at.is_none();
+        let time = if self.animate() { ui.input(|i| i.time) } else { 0.0 };
         let mut changing = false;
         for (i, arc) in arcs.iter().enumerate() {
             changing |= self.draw_arc(&painter, arc, &connections, now, time, Some(i) == hovered);
@@ -786,7 +802,7 @@ impl App {
         } else {
             painter.line(arc.points.clone(), line);
         }
-        if self.settings.animate {
+        if self.animate() {
             // Different start times, so that the lights do not move in step.
             let shift = f64::from((arc.group.key.spot.0 * 37 + arc.group.key.spot.1 * 17).rem_euclid(100)) / 100.0;
             let lights = arc.group.members.len().min(3);
@@ -1116,6 +1132,20 @@ fn style(ctx: &Context) {
         s.visuals.override_text_color = Some(Color32::from_gray(212));
         s.spacing.item_spacing = vec2(8.0, 4.0);
     });
+}
+
+#[cfg(windows)]
+fn software_rendering(cc: &eframe::CreationContext<'_>) -> bool {
+    let adapter = cc.wgpu_render_state.as_ref().map(|s| s.adapter.get_info().device_type);
+    adapter == Some(eframe::wgpu::DeviceType::Cpu)
+}
+
+#[cfg(not(windows))]
+fn software_rendering(cc: &eframe::CreationContext<'_>) -> bool {
+    use eframe::glow::{HasContext, RENDERER};
+    // SAFETY: the context is current while the app is created, and reading a parameter changes nothing.
+    let name = cc.gl.as_ref().map(|gl| unsafe { gl.get_parameter_string(RENDERER) }).unwrap_or_default().to_lowercase();
+    ["llvmpipe", "softpipe", "swrast", "software"].iter().any(|s| name.contains(s))
 }
 
 fn rgb([r, g, b]: [u8; 3]) -> Color32 {

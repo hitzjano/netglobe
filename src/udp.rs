@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-/// Socket id to peers. The id is the inode on Linux and [`id`] elsewhere.
+/// Socket id to peers. The id is the inode on Linux and [`id`] elsewhere. No entry: the peer is not known. An empty
+/// entry: the socket is only the shadow of another one and should not be shown.
 pub type Peers = HashMap<u64, Vec<(IpAddr, u16)>>;
 
 #[cfg(target_os = "linux")]
@@ -71,8 +72,8 @@ mod linux {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn id(pid: u32, local_port: u16) -> u64 {
-    u64::from(pid) << 16 | u64::from(local_port)
+pub fn id(pid: u32, local_port: u16, ipv6: bool) -> u64 {
+    u64::from(ipv6) << 48 | u64::from(pid) << 16 | u64::from(local_port)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -84,13 +85,50 @@ pub fn peers() -> Peers {
 /// same functions as netstat, looked up at run time. Where they are missing, UDP sockets simply have no peer.
 #[cfg(windows)]
 pub fn peers() -> Peers {
+    let v4 = windows::read(c"InternalGetUdpTable2", &windows::V4);
+    let v6 = windows::read(c"InternalGetUdp6Table2", &windows::V6);
     let mut peers = Peers::new();
-    for (function, row) in [(c"InternalGetUdpTable2", &windows::V4), (c"InternalGetUdp6Table2", &windows::V6)] {
-        for (pid, local_port, peer) in windows::read(function, row) {
-            peers.entry(id(pid, local_port)).or_default().push(peer);
+    for (pid, local_port, peer) in &v6 {
+        peers.entry(id(*pid, *local_port, true)).or_default().push(*peer);
+    }
+    for row in &v4 {
+        let known = peers.entry(id(row.0, row.1, false)).or_default();
+        if !is_shadow(row, &v6) {
+            known.push(row.2);
         }
     }
     peers
+}
+
+/// Process, local port and peer.
+#[cfg(any(windows, test))]
+type Row = (u32, u16, (IpAddr, u16));
+
+/// A socket for both IPv4 and IPv6, as browsers use for QUIC, is in both tables. The IPv4 table then shows the last
+/// four bytes of the IPv6 address as if they were an IPv4 address, which would point to a random place on the map.
+#[cfg(any(windows, test))]
+fn is_shadow((pid, local_port, (ip, port)): &Row, v6: &[Row]) -> bool {
+    let IpAddr::V4(v4) = ip else { return false };
+    v6.iter().any(|(pid6, local_port6, (ip6, port6))| {
+        let same_end = matches!(ip6, IpAddr::V6(ip6) if ip6.octets()[12..] == v4.octets());
+        (pid, local_port, port) == (pid6, local_port6, port6) && same_end
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadows_of_ipv6_sockets() {
+        let row = |pid, port, ip: &str| (pid, port, (ip.parse().unwrap(), 443));
+        let v6 = [row(7, 5000, "2a02:26f0:e300::215:213a"), row(7, 5001, "::ffff:8.8.8.8")];
+        assert!(is_shadow(&row(7, 5000, "2.21.33.58"), &v6));
+        assert!(is_shadow(&row(7, 5001, "8.8.8.8"), &v6), "the IPv6 table has the real address too");
+        assert!(!is_shadow(&row(7, 5000, "8.8.8.8"), &v6));
+        assert!(!is_shadow(&row(8, 5000, "2.21.33.58"), &v6), "other process");
+        assert!(!is_shadow(&row(7, 5002, "2.21.33.58"), &v6), "other socket");
+    }
 }
 
 #[cfg(windows)]
@@ -101,7 +139,7 @@ mod windows {
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree, HeapSize};
 
     /// Byte offsets inside MIB_UDPROW2 and MIB_UDP6ROW2.
-    pub struct Row {
+    pub struct Layout {
         size: usize,
         address_len: usize,
         local_port: usize,
@@ -110,15 +148,16 @@ mod windows {
         remote_port: usize,
     }
 
-    pub const V4: Row = Row { size: 168, address_len: 4, local_port: 4, pid: 8, remote_address: 160, remote_port: 164 };
-    pub const V6: Row =
-        Row { size: 200, address_len: 16, local_port: 20, pid: 24, remote_address: 176, remote_port: 196 };
+    pub const V4: Layout =
+        Layout { size: 168, address_len: 4, local_port: 4, pid: 8, remote_address: 160, remote_port: 164 };
+    pub const V6: Layout =
+        Layout { size: 200, address_len: 16, local_port: 20, pid: 24, remote_address: 176, remote_port: 196 };
     /// The row count, padded because rows contain 64-bit values.
     const HEADER: usize = 8;
 
     type GetTable = unsafe extern "system" fn(table: *mut *mut c_void, heap: *mut c_void, flags: u32) -> u32;
 
-    pub fn read(function: &CStr, row: &Row) -> Vec<(u32, u16, (IpAddr, u16))> {
+    pub fn read(function: &CStr, row: &Layout) -> Vec<super::Row> {
         // SAFETY: iphlpapi.dll is a system library and stays loaded. The function allocates the table on the heap
         // passed in; the slice below never exceeds the size of that allocation, which is freed afterwards.
         unsafe {
@@ -145,7 +184,7 @@ mod windows {
         }
     }
 
-    pub fn parse(table: &[u8], row: &Row) -> Vec<(u32, u16, (IpAddr, u16))> {
+    pub fn parse(table: &[u8], row: &Layout) -> Vec<super::Row> {
         let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let port_at = |bytes: &[u8], at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
         if table.len() < HEADER {
