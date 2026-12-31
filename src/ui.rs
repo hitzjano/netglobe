@@ -1,0 +1,1222 @@
+//! The window: map with arcs, list, details and dialogs.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use eframe::egui::text::{LayoutJob, TextWrapping};
+use eframe::egui::{
+    self, Align, Align2, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontId, Grid, Id, Layout, Modal, Panel,
+    Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+};
+
+use crate::capture::{State, Transport};
+use crate::geo::{self, GeoDb};
+use crate::ipfilter::Scope;
+use crate::learn::{self, Page};
+use crate::map::{self, City, Map};
+use crate::model::{self, Category, ColorBy, Connection, Group, GroupKey, ProgramColors};
+use crate::projection::{self, View};
+use crate::services;
+use crate::settings::{Home, Settings};
+use crate::worker::{self, Download, Shared, lock};
+
+/// Frames per second of the arc animation. More would look only slightly smoother but cost more CPU.
+const FRAME: Duration = Duration::from_millis(50);
+/// From this zoom on all ends of arcs have a name.
+const END_NAMES_ZOOM: f32 = 6.0;
+const ROW: f32 = 46.0;
+const DB_IP: &str = "https://db-ip.com";
+
+#[derive(Clone, PartialEq)]
+enum Selection {
+    Connection(u64),
+    Group(GroupKey),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Newest,
+    Program,
+}
+
+/// One line in the list.
+enum Row {
+    /// Index of the connection.
+    Connection(usize),
+    /// UDP sockets of one program without a visible destination.
+    Hidden { program: Option<String>, pid: Option<u32>, ports: Vec<u16> },
+}
+
+struct Picker {
+    search: String,
+    cities: Vec<City>,
+}
+
+impl Picker {
+    fn new() -> Self {
+        Self { search: String::new(), cities: map::cities() }
+    }
+}
+
+pub struct App {
+    demo: bool,
+    shared: Arc<Shared>,
+    settings: Settings,
+    home: Option<Home>,
+    map: Map,
+    cities: Vec<City>,
+    view: View,
+    connections: Arc<Vec<Connection>>,
+    program_colors: ProgramColors,
+    error: Option<String>,
+    paused_at: Option<Instant>,
+    search: String,
+    program: Option<String>,
+    hidden: HashSet<Category>,
+    sort: Sort,
+    selected: Option<Selection>,
+    scroll_to_selected: bool,
+    picker: Option<Picker>,
+    ask_database: bool,
+    learn: bool,
+    page: Page,
+    about: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
+        style(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        let shared = worker::start(demo, move || ctx.request_repaint());
+        let settings = if demo { Settings::default() } else { Settings::load() };
+        let home = if demo { Some(crate::demo::home()) } else { settings.home.clone() };
+        let no_database = || crate::settings::data_dir().and_then(|d| GeoDb::open(&d)).is_none();
+        Self {
+            demo,
+            shared,
+            picker: home.is_none().then(Picker::new),
+            ask_database: !demo && !settings.database_declined && no_database(),
+            home,
+            settings,
+            map: Map::new(),
+            cities: map::cities().into_iter().filter(|c| c.rank <= 6).collect(),
+            view: View::default(),
+            connections: Arc::default(),
+            program_colors: ProgramColors::default(),
+            error: None,
+            paused_at: None,
+            search: String::new(),
+            program: None,
+            hidden: HashSet::new(),
+            sort: Sort::Newest,
+            selected: None,
+            scroll_to_selected: false,
+            learn: false,
+            page: Page::Start,
+            about: false,
+        }
+    }
+
+    fn save(&mut self) {
+        if !self.demo
+            && let Err(e) = self.settings.save()
+        {
+            self.error = Some(e);
+        }
+    }
+
+    fn download(&mut self, ctx: &Context) {
+        let ctx = ctx.clone();
+        worker::start_download(&self.shared, move || ctx.request_repaint());
+    }
+
+    fn color(&self, c: &Connection) -> Color32 {
+        rgb(Category::of(c, self.settings.color_by).color(&self.program_colors))
+    }
+
+    fn in_scope(&self, c: &Connection) -> bool {
+        match c.scope {
+            Scope::Public => true,
+            Scope::Local | Scope::Multicast => self.settings.show_local,
+            Scope::Loopback | Scope::Reserved => false,
+        }
+    }
+
+    /// Search and program filter, but not the legend.
+    fn matches(&self, c: &Connection) -> bool {
+        self.program.as_ref().is_none_or(|p| c.program() == p) && matches_search(c, &self.search)
+    }
+
+    fn visible(&self, c: &Connection) -> bool {
+        c.key.remote.is_some()
+            && self.in_scope(c)
+            && self.matches(c)
+            && !self.hidden.contains(&Category::of(c, self.settings.color_by))
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut shown: Vec<usize> =
+            (0..self.connections.len()).filter(|i| self.visible(&self.connections[*i])).collect();
+        match self.sort {
+            Sort::Newest => shown.reverse(),
+            Sort::Program => shown.sort_by_key(|i| {
+                let c = &self.connections[*i];
+                (c.program.is_none(), c.program().to_lowercase(), c.id)
+            }),
+        }
+        let mut rows: Vec<Row> = shown.into_iter().map(Row::Connection).collect();
+        if self.settings.show_unknown_peers {
+            let mut sockets: BTreeMap<(Option<String>, Option<u32>), Vec<u16>> = BTreeMap::new();
+            for c in self.connections.iter() {
+                if c.key.remote.is_none() && c.ended.is_none() && c.scope != Scope::Loopback && self.matches(c) {
+                    sockets.entry((c.program.clone(), c.pid)).or_default().push(c.key.local.1);
+                }
+            }
+            rows.extend(sockets.into_iter().map(|((program, pid), mut ports)| {
+                ports.sort_unstable();
+                ports.dedup();
+                Row::Hidden { program, pid, ports }
+            }));
+        }
+        rows
+    }
+
+    fn is_selected(&self, c: &Connection) -> bool {
+        match &self.selected {
+            Some(Selection::Connection(id)) => c.id == *id,
+            Some(Selection::Group(key)) => {
+                c.geo.place.as_ref().is_some_and(|p| model::spot(p) == key.spot)
+                    && Category::of(c, self.settings.color_by) == key.category
+            }
+            None => false,
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused_at = if self.paused_at.is_some() { None } else { Some(Instant::now()) };
+        self.shared.paused.store(self.paused_at.is_some(), Relaxed);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.paused_at.is_none() {
+            match &*lock(&self.shared.connections) {
+                Ok(connections) => self.connections = connections.clone(),
+                Err(e) => self.error = Some(format!("Cannot read the connections: {e}")),
+            }
+        }
+        for c in self.connections.iter() {
+            if let Some(program) = &c.program {
+                self.program_colors.assign(program);
+            }
+        }
+        // The selected connection may be gone.
+        if self.selected.is_some() && !self.connections.iter().any(|c| self.is_selected(c)) {
+            self.selected = None;
+        }
+        let now = self.paused_at.unwrap_or_else(Instant::now);
+        Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        Panel::right("list").default_size(410.0).size_range(330.0..=640.0).show(ui, |ui| self.side(ui, now));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(map::OCEAN)).show(ui, |ui| self.map(ui, now));
+        self.dialogs(&ui.ctx().clone());
+    }
+}
+
+// Bars -----------------------------------------------------------------------------------------------------------------
+
+impl App {
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("netglobe").size(17.0).strong().color(ACCENT));
+            if self.demo {
+                ui.label(RichText::new("DEMO, invented data").small().color(Color32::BLACK).background_color(AMBER));
+            }
+            ui.separator();
+            ui.add(
+                TextEdit::singleline(&mut self.search).hint_text("Search program, address, place").desired_width(210.0),
+            );
+            let mut programs: Vec<&str> =
+                self.connections.iter().filter(|c| self.in_scope(c)).map(Connection::program).collect();
+            programs.sort_by_key(|p| p.to_lowercase());
+            programs.dedup();
+            let mut chosen = self.program.clone();
+            ComboBox::from_id_salt("program")
+                .width(150.0)
+                .selected_text(chosen.as_deref().unwrap_or("All programs"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, None, "All programs");
+                    for p in programs {
+                        ui.selectable_value(&mut chosen, Some(p.to_owned()), p);
+                    }
+                });
+            self.program = chosen;
+            ui.separator();
+            ui.label("Color:");
+            let before = self.settings.color_by;
+            ui.selectable_value(&mut self.settings.color_by, ColorBy::Protocol, "Protocol");
+            ui.selectable_value(&mut self.settings.color_by, ColorBy::Program, "Program");
+            if before != self.settings.color_by {
+                self.hidden.clear();
+                if matches!(self.selected, Some(Selection::Group(_))) {
+                    self.selected = None;
+                }
+                self.save();
+            }
+            ui.separator();
+            let paused = self.paused_at.is_some();
+            let pause = ui.selectable_label(paused, if paused { "Resume" } else { "Pause" });
+            if pause.on_hover_text("Freeze the picture to look at it calmly").clicked() {
+                self.toggle_pause();
+            }
+            if ui.selectable_label(self.learn, "How traffic works").clicked() {
+                self.learn = !self.learn;
+            }
+            ui.menu_button("Menu", |ui| self.menu(ui));
+        });
+        ui.add_space(4.0);
+    }
+
+    fn menu(&mut self, ui: &mut Ui) {
+        let before = self.settings.clone();
+        ui.checkbox(&mut self.settings.show_local, "Show local network in the list");
+        ui.checkbox(&mut self.settings.show_unknown_peers, "Show UDP with hidden destination");
+        ui.checkbox(&mut self.settings.animate, "Animate arcs");
+        if before != self.settings {
+            self.save();
+        }
+        ui.separator();
+        if !self.demo {
+            if ui.button("Change my location…").clicked() {
+                self.picker = Some(Picker::new());
+                ui.close();
+            }
+            let month = lock(&self.shared.database).as_ref().map(|d| d.month.clone());
+            let label = match &month {
+                None => "Download location database…",
+                Some(m) if *m < geo::current_month() => "Update location database…",
+                Some(_) => "Location database is up to date",
+            };
+            let outdated = month.as_ref().is_none_or(|m| *m < geo::current_month());
+            if ui.add_enabled(outdated, egui::Button::new(label)).clicked() {
+                self.ask_database = true;
+                ui.close();
+            }
+        }
+        if ui.button("About").clicked() {
+            self.about = true;
+            ui.close();
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let alive = || self.connections.iter().filter(|c| c.ended.is_none() && c.key.remote.is_some());
+            let count = |t: Transport| alive().filter(|c| c.scope == Scope::Public && c.key.transport == t).count();
+            ui.label(format!("{} TCP", count(Transport::Tcp)));
+            ui.label(format!("{} UDP", count(Transport::Udp)));
+            let local = alive().filter(|c| matches!(c.scope, Scope::Local | Scope::Multicast)).count();
+            ui.weak(format!("{local} in the local network"));
+            let failed = match &*lock(&self.shared.download) {
+                Download::Running(p) => {
+                    let (received, total) = (p.received.load(Relaxed) as f32, p.total.load(Relaxed) as f32);
+                    let text = format!("Location database: {:.0} of {:.0} MB", received / 1e6, total / 1e6);
+                    ui.add(ProgressBar::new(received / total.max(1.0)).desired_width(230.0).text(text));
+                    if ui.small_button("Cancel").clicked() {
+                        p.cancel.store(true, Relaxed);
+                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    None
+                }
+                Download::Failed(e) => Some(e.clone()),
+                Download::Idle => None,
+            };
+            if let Some(e) = failed.or(self.error.clone()) {
+                ui.colored_label(Color32::LIGHT_RED, e);
+                if ui.small_button("OK").clicked() {
+                    self.error = None;
+                    *lock(&self.shared.download) = Download::Idle;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.hyperlink_to("IP Geolocation by DB-IP", DB_IP);
+                if !self.demo && lock(&self.shared.database).is_none() {
+                    ui.colored_label(AMBER, "No location database: list only");
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+}
+
+// List and details -----------------------------------------------------------------------------------------------------
+
+impl App {
+    fn side(&mut self, ui: &mut Ui, now: Instant) {
+        if self.selected.is_some() {
+            Panel::bottom("details").resizable(true).default_size(330.0).min_size(260.0).show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| self.details(ui, now));
+            });
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.list(ui, now));
+    }
+
+    fn list(&mut self, ui: &mut Ui, now: Instant) {
+        let rows = self.rows();
+        let connections = rows.iter().filter(|r| matches!(r, Row::Connection(_))).count();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(format!("{connections} connections"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.selectable_value(&mut self.sort, Sort::Program, "By program");
+                ui.selectable_value(&mut self.sort, Sort::Newest, "Newest");
+            });
+        });
+        ui.separator();
+        if rows.is_empty() {
+            ui.add_space(20.0);
+            let filtered = !self.search.is_empty() || self.program.is_some() || !self.hidden.is_empty();
+            let text = if filtered { "Nothing matches the filters." } else { "No connections right now." };
+            ui.vertical_centered(|ui| ui.weak(text));
+            return;
+        }
+        let mut area = ScrollArea::vertical().auto_shrink([false, false]);
+        if std::mem::take(&mut self.scroll_to_selected) {
+            let selected = |r: &Row| matches!(r, Row::Connection(i) if self.is_selected(&self.connections[*i]));
+            if let Some(index) = rows.iter().position(selected) {
+                area = area.vertical_scroll_offset(index as f32 * (ROW + ui.spacing().item_spacing.y));
+            }
+        }
+        area.show_rows(ui, ROW, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                match row {
+                    Row::Connection(i) => self.connection_row(ui, *i, now),
+                    Row::Hidden { program, pid, ports } => hidden_row(ui, program.as_deref(), *pid, ports),
+                }
+            }
+        });
+    }
+
+    fn connection_row(&mut self, ui: &mut Ui, index: usize, now: Instant) {
+        let c = &self.connections[index];
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+        let selected = self.is_selected(c);
+        let opacity = c.opacity(now) * 0.75 + 0.25;
+        let color = self.color(c);
+        let painter = ui.painter_at(rect);
+        let background = if selected {
+            color.gamma_multiply(0.22)
+        } else if response.hovered() {
+            Color32::from_white_alpha(10)
+        } else {
+            color.gamma_multiply(0.30 * c.glow(now))
+        };
+        painter.rect_filled(rect, 4.0, background);
+        painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW)), 1.0, color.gamma_multiply(opacity));
+
+        let bright = Color32::from_gray(228).gamma_multiply(opacity);
+        let faint = Color32::from_gray(150).gamma_multiply(opacity);
+        let small = FontId::proportional(12.0);
+        let (left, right) = (rect.left() + 11.0, rect.right() - 6.0);
+        let (first, second) = (rect.top() + 14.0, rect.top() + 33.0);
+
+        let age = match c.ended {
+            Some(_) => "ended".to_owned(),
+            None => format!("{}{}", if c.preexisting { ">" } else { "" }, duration(c.age(now))),
+        };
+        let age = painter.text(pos2(right, first), Align2::RIGHT_CENTER, age, small.clone(), faint);
+        let badge = badge(&painter, pos2(age.left() - 8.0, first), c, opacity);
+        let pid = c.pid.map_or(String::new(), |p| format!("  PID {p}"));
+        let mut title = one_line(c.program(), FontId::proportional(14.0), bright, badge.left() - left - 8.0);
+        title.append(&pid, 0.0, egui::TextFormat::simple(FontId::proportional(11.0), faint));
+        paint_left(&painter, pos2(left, first), title);
+
+        let place = match (&c.geo.place, c.scope) {
+            (Some(place), _) => place.name(),
+            (None, Scope::Public) => "unknown place".into(),
+            (None, _) => "local network".into(),
+        };
+        let place = painter.layout_job(one_line(&place, small.clone(), faint, rect.width() * 0.48));
+        let start = right - place.size().x;
+        painter.galley(pos2(start, second - place.size().y / 2.0), place, faint);
+        let arrow = if c.incoming { "from" } else { "to" };
+        let remote = format!("{arrow} {}", c.key.remote.map(address).unwrap_or_default());
+        paint_left(&painter, pos2(left, second), one_line(&remote, small, faint, start - left - 8.0));
+
+        let id = c.id;
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            self.selected = if selected && matches!(self.selected, Some(Selection::Connection(_))) {
+                None
+            } else {
+                Some(Selection::Connection(id))
+            };
+        }
+    }
+
+    fn details(&mut self, ui: &mut Ui, now: Instant) {
+        let connections = self.connections.clone();
+        let members: Vec<&Connection> = connections.iter().filter(|c| self.is_selected(c)).collect();
+        ui.add_space(4.0);
+        match (&self.selected, members.as_slice()) {
+            (Some(Selection::Group(_)), [first, _, ..]) => {
+                let place = first.geo.place.as_ref().map(|p| p.name()).unwrap_or_default();
+                self.details_title(ui, &format!("{} connections to {place}", members.len()));
+                ui.weak("They share one arc because they go to the same place. Choose one for its story.");
+                ui.add_space(4.0);
+                for c in members {
+                    let text = format!(
+                        "{}  ·  {}  ·  {}  ·  {}",
+                        c.program(),
+                        c.kind.label(),
+                        c.geo.network.as_deref().unwrap_or("unknown network"),
+                        c.key.remote.map(address).unwrap_or_default()
+                    );
+                    if ui.link(text).clicked() {
+                        self.selected = Some(Selection::Connection(c.id));
+                    }
+                }
+            }
+            (_, [c, ..]) => self.connection_details(ui, c, now),
+            _ => {}
+        }
+        ui.add_space(6.0);
+    }
+
+    fn details_title(&mut self, ui: &mut Ui, text: &str) {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    self.selected = None;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).size(15.0).strong()).truncate());
+                });
+            });
+        });
+    }
+
+    fn connection_details(&mut self, ui: &mut Ui, c: &Connection, now: Instant) {
+        self.details_title(ui, c.program());
+        ui.label(story(c));
+        let network = c.geo.network.as_deref().unwrap_or("Server");
+        if c.scope == Scope::Public {
+            learn::journey(ui, ["Your PC", "Router", "Provider", network], c.kind);
+        }
+        ui.label(RichText::new(c.kind.label()).strong().color(rgb(c.kind.color())));
+        ui.label(c.kind.explanation());
+        ui.add_space(6.0);
+        Grid::new("details").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
+            let mut line = |name: &str, value: String, hint: &str| {
+                ui.weak(name).on_hover_text(hint);
+                ui.add(egui::Label::new(value).wrap()).on_hover_text(hint);
+                ui.end_row();
+            };
+            if let Some(remote) = c.key.remote {
+                let port = services::port_name(c.key.transport, remote.1).map_or(String::new(), |(n, _)| format!("  ({n})"));
+                line("Other side", format!("{}{port}", address(remote)), "Address and port of the other computer. The address finds the computer, the port the program on it.");
+            }
+            line("This PC", address(c.key.local), "Your own end. For outgoing connections the system picks a random free port.");
+            line("Program", format!("{}, PID {}", c.program(), c.pid.map_or("unknown".into(), |p| p.to_string())), if c.program.is_none() { "Without administrator rights the system does not tell who owns this one. That is common for system services and no sign of danger." } else { "The PID is the number the system gave the running program." });
+            let (state, hint) = state(c);
+            line("Transport", format!("{}, {}", c.key.transport.label(), if c.key.local.0.is_ipv4() { "IPv4" } else { "IPv6" }), "TCP checks that everything arrives, UDP just sends. See \"How traffic works\".");
+            line("State", state.into(), hint);
+            line("Seen for", format!("{}{}", duration(c.age(now)), if c.preexisting { " (older than netglobe's start)" } else { "" }), "Counted from the moment netglobe noticed it.");
+            if let Some(network) = &c.geo.network {
+                line("Network", network.clone(), "The company that runs the network of this address. Often a hosting company, not the maker of the program.");
+            }
+            if let Some(place) = &c.geo.place {
+                line("Place", format!("{} (approximate)", place.name()), "From the DB-IP database. The country is often right, the city often is not.");
+                if let Some(home) = &self.home {
+                    let km = projection::distance_km((home.lat, home.lon), (place.lat, place.lon));
+                    line("Distance", format!("{km:.0} km, light needs {:.1} ms there and back", km / 100.0), "Light in a glass fiber travels about 200,000 km per second. A real ping is always longer: cables take detours and routers need time. If your ping is shorter than this, the server is somewhere else.");
+                }
+            }
+        });
+    }
+}
+
+fn story(c: &Connection) -> String {
+    let who = c.geo.network.as_deref().map_or("a server".to_owned(), |n| format!("a server of {n}"));
+    let place = match &c.geo.place {
+        Some(p) => format!(" near {}", p.name()),
+        None if c.scope != Scope::Public => " in your local network".into(),
+        None => String::new(),
+    };
+    let program = c.program.as_deref().unwrap_or("A program the system does not name");
+    match (c.incoming, c.key.transport) {
+        (true, _) => format!(
+            "Someone on {}{place} connected to {program} on this PC.",
+            who.replace("a server of", "the network of")
+        ),
+        (false, Transport::Tcp) => format!("{program} opened a connection to {who}{place}."),
+        (false, Transport::Udp) => format!("{program} exchanges UDP packets with {who}{place}."),
+    }
+}
+
+fn state(c: &Connection) -> (&'static str, &'static str) {
+    if c.ended.is_some() {
+        return ("Ended", "The connection no longer exists.");
+    }
+    match c.state {
+        State::Opening => ("Opening", "The first packet is out, the other side has not agreed yet."),
+        State::Open => ("Open", "Both sides agreed to talk. That does not mean that data flows right now."),
+        State::Closing => ("Closing", "One side said goodbye, the other is not done yet."),
+        State::Stateless => ("None", "UDP knows no connections: packets are just sent."),
+    }
+}
+
+fn hidden_row(ui: &mut Ui, program: Option<&str>, pid: Option<u32>, ports: &[u16]) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let faint = Color32::from_gray(130);
+    painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW)), 1.0, Color32::from_gray(80));
+    let left = rect.left() + 11.0;
+    let mut title = one_line(
+        program.unwrap_or(model::UNKNOWN),
+        FontId::proportional(14.0),
+        Color32::from_gray(185),
+        rect.width() - 80.0,
+    );
+    let pid = pid.map_or(String::new(), |p| format!("  PID {p}"));
+    title.append(&pid, 0.0, egui::TextFormat::simple(FontId::proportional(11.0), faint));
+    paint_left(&painter, pos2(left, rect.top() + 14.0), title);
+    painter.text(
+        pos2(rect.right() - 6.0, rect.top() + 14.0),
+        Align2::RIGHT_CENTER,
+        "UDP",
+        FontId::proportional(11.0),
+        faint,
+    );
+    let list: Vec<String> = ports.iter().map(u16::to_string).collect();
+    let text = format!(
+        "{} open port{}, destination hidden: {}",
+        ports.len(),
+        if ports.len() == 1 { "" } else { "s" },
+        list.join(", ")
+    );
+    paint_left(
+        &painter,
+        pos2(left, rect.top() + 33.0),
+        one_line(&text, FontId::proportional(12.0), faint, rect.width() - 20.0),
+    );
+    response.on_hover_text(
+        "This program can send and receive UDP here, but the system does not say with whom. Many programs only wait for \
+         answers this way; Firefox also uses it for HTTP/3.",
+    );
+}
+
+fn matches_search(c: &Connection, search: &str) -> bool {
+    let field = |text: &str, word: &str| text.to_lowercase().contains(word);
+    let remote = c.key.remote.map(address).unwrap_or_default();
+    let place = c.geo.place.as_ref().map(|p| p.name()).unwrap_or_default();
+    let pid = c.pid.map_or(String::new(), |p| p.to_string());
+    search.to_lowercase().split_whitespace().all(|word| {
+        field(c.program(), word)
+            || field(&remote, word)
+            || field(&place, word)
+            || field(c.geo.network.as_deref().unwrap_or(""), word)
+            || field(c.kind.label(), word)
+            || field(c.key.transport.label(), word)
+            || pid == word
+    })
+}
+
+// Map ------------------------------------------------------------------------------------------------------------------
+
+struct DrawnArc {
+    group: Group,
+    points: Vec<Pos2>,
+}
+
+impl App {
+    fn map(&mut self, ui: &mut Ui, now: Instant) {
+        let rect = ui.max_rect();
+        let response = ui.interact(rect, Id::unique("map"), Sense::click_and_drag());
+        self.navigate(ui, rect, &response);
+        let painter = ui.painter_at(rect);
+        painter.add(self.map.shape(self.view, rect, ui.ctx().pixels_per_point()));
+
+        let connections = self.connections.clone();
+        let shown = connections.iter().enumerate().filter(|(_, c)| self.visible(c));
+        let groups = model::group(shown, self.settings.color_by);
+        let home = self.home.as_ref().map(|h| self.view.to_screen(rect, projection::project(h.lon, h.lat)));
+        let arcs: Vec<DrawnArc> = groups
+            .into_iter()
+            .map(|group| {
+                let end = self.view.to_screen(rect, projection::project(group.place.lon, group.place.lat));
+                let points = home.map_or_else(|| vec![end, end], |h| projection::arc(h, end, group.lane));
+                DrawnArc { group, points }
+            })
+            .collect();
+
+        self.map_labels(&painter, rect, &arcs);
+
+        let pointer = response.hover_pos();
+        let hovered = pointer.and_then(|p| {
+            // The end point is a better target than the line, because all lines meet at home.
+            let distance = |a: &DrawnArc| {
+                (a.points[a.points.len() - 1].distance(p) - 4.0).min(projection::distance_to(&a.points, p))
+            };
+            let nearest = arcs.iter().enumerate().map(|(i, a)| (i, distance(a))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+            (nearest.1 < 7.0).then_some(nearest.0)
+        });
+        if response.clicked() {
+            self.selected = hovered.map(|i| match arcs[i].group.members.as_slice() {
+                [only] => Selection::Connection(connections[*only].id),
+                _ => Selection::Group(arcs[i].group.key.clone()),
+            });
+            self.scroll_to_selected = hovered.is_some();
+        }
+
+        // Without focus the picture stands still, which saves most of the CPU time.
+        let focused = ui.input(|i| i.focused);
+        let moving = self.settings.animate && focused && self.paused_at.is_none();
+        let time = if self.settings.animate { ui.input(|i| i.time) } else { 0.0 };
+        let mut changing = false;
+        for (i, arc) in arcs.iter().enumerate() {
+            changing |= self.draw_arc(&painter, arc, &connections, now, time, Some(i) == hovered);
+        }
+        self.draw_ends(&painter, rect, &arcs, hovered);
+        if let Some(h) = home {
+            painter.circle(h, 4.0, Color32::WHITE, Stroke::new(3.0, Color32::from_white_alpha(60)));
+        }
+        if let Some(arc) = hovered.map(|i| &arcs[i]) {
+            self.tooltip(&response, arc, &connections);
+        }
+        self.legend(ui, rect);
+        self.zoom_buttons(ui, rect);
+        if focused && ((moving && !arcs.is_empty()) || (changing && self.paused_at.is_none())) {
+            ui.ctx().request_repaint_after(FRAME);
+        }
+    }
+
+    fn navigate(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
+        self.view.clamp(rect);
+        if response.dragged() {
+            self.view.pan(rect, response.drag_delta());
+        }
+        if let Some(pointer) = response.hover_pos() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            // Ctrl + wheel arrives as pinch.
+            let factor = (scroll * 0.005).exp() * pinch;
+            if factor != 1.0 {
+                self.view.zoom_at(rect, pointer, factor);
+            }
+        }
+        if response.double_clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            self.view.zoom_at(rect, pointer, 2.0);
+        }
+    }
+
+    fn map_labels(&self, painter: &egui::Painter, rect: Rect, arcs: &[DrawnArc]) {
+        let level = map::level(self.view, rect);
+        // Keep the ends of the arcs and their names readable.
+        let name = if self.view.zoom > END_NAMES_ZOOM { vec2(150.0, 34.0) } else { vec2(16.0, 16.0) };
+        let ends = arcs.iter().map(|a| a.points[a.points.len() - 1]);
+        let mut taken: Vec<Rect> =
+            ends.map(|e| Rect::from_center_size(e + vec2(0.0, name.y / 2.0 - 8.0), name)).collect();
+        let mut place = |at: Pos2, text: &str, size: f32, color: Color32, dot: bool| {
+            if !rect.contains(at) {
+                return;
+            }
+            let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
+            let corner = if dot { at + vec2(5.0, -galley.size().y / 2.0) } else { at - galley.size() / 2.0 };
+            let area = Rect::from_min_size(corner, galley.size()).expand(3.0);
+            if taken.iter().any(|t| t.intersects(area)) {
+                return;
+            }
+            taken.push(area);
+            if dot {
+                painter.circle_filled(at, 1.5, color);
+            }
+            painter.galley(corner, galley, color);
+        };
+        for c in self.map.countries.iter().filter(|c| c.min_level <= level) {
+            place(self.view.to_screen(rect, c.position), &c.name, 11.5, Color32::from_rgb(98, 122, 150), false);
+        }
+        if level >= 3.6 {
+            let rank = ((level - 3.0) * 1.6) as u8;
+            for c in self.cities.iter().filter(|c| c.rank <= rank) {
+                let at = self.view.to_screen(rect, projection::project(c.lon, c.lat));
+                place(at, c.name, 11.0, Color32::from_rgb(128, 143, 163), true);
+            }
+        }
+    }
+
+    /// Returns whether it is still glowing or fading.
+    fn draw_arc(
+        &self,
+        painter: &egui::Painter,
+        arc: &DrawnArc,
+        connections: &[Connection],
+        now: Instant,
+        time: f64,
+        hovered: bool,
+    ) -> bool {
+        let members = || arc.group.members.iter().map(|i| &connections[*i]);
+        let opacity = members().map(|c| c.opacity(now)).fold(0.0, f32::max);
+        let glow = members().map(|c| c.glow(now)).fold(0.0, f32::max);
+        let highlighted = hovered || members().any(|c| self.is_selected(c));
+        let dimmed = self.selected.is_some() && !highlighted;
+        let strength = opacity * if dimmed { 0.25 } else { 1.0 };
+        let color = rgb(arc.group.key.category.color(&self.program_colors));
+        let width = 1.3 + (arc.group.members.len() as f32).ln() * 0.45 + if highlighted { 1.2 } else { 0.0 };
+
+        let halo = strength * (0.10 + 0.45 * glow + if highlighted { 0.18 } else { 0.0 });
+        painter.line(arc.points.clone(), Stroke::new(width + 5.0 + 4.0 * glow, color.gamma_multiply(halo)));
+        let line =
+            Stroke::new(width, color.gamma_multiply(strength * (0.62 + 0.38 * glow.max(f32::from(highlighted)))));
+        if arc.group.only_udp {
+            // UDP: separate packets that hurry along.
+            let offset = if arc.group.only_incoming { time * 22.0 } else { -time * 22.0 };
+            painter.extend(Shape::dashed_line_with_offset(
+                &arc.points,
+                line,
+                &[7.0],
+                &[6.0],
+                offset.rem_euclid(13.0) as f32 - 13.0,
+            ));
+        } else {
+            painter.line(arc.points.clone(), line);
+        }
+        if self.settings.animate {
+            // Different start times, so that the lights do not move in step.
+            let shift = f64::from((arc.group.key.spot.0 * 37 + arc.group.key.spot.1 * 17).rem_euclid(100)) / 100.0;
+            let lights = arc.group.members.len().min(3);
+            for n in 0..lights {
+                let mut t = (time * 0.32 + shift + n as f64 / lights as f64).fract() as f32;
+                if arc.group.only_incoming {
+                    t = 1.0 - t;
+                }
+                let at = point_at(&arc.points, t);
+                painter.circle_filled(at, width * 2.6, color.gamma_multiply(0.25 * strength));
+                painter.circle_filled(at, width * 1.1, Color32::WHITE.gamma_multiply(0.9 * strength));
+            }
+        }
+        if glow > 0.0 {
+            let end = arc.points[arc.points.len() - 1];
+            painter.circle_stroke(end, 5.0 + 22.0 * (1.0 - glow), Stroke::new(2.0, color.gamma_multiply(glow)));
+        }
+        glow > 0.0 || opacity < 1.0
+    }
+
+    /// One dot per place, with the number of connections.
+    fn draw_ends(&self, painter: &egui::Painter, rect: Rect, arcs: &[DrawnArc], hovered: Option<usize>) {
+        for same_place in arcs.chunk_by(|a, b| a.group.key.spot == b.group.key.spot) {
+            let end = same_place[0].points[same_place[0].points.len() - 1];
+            if !rect.contains(end) {
+                continue;
+            }
+            let count: usize = same_place.iter().map(|a| a.group.members.len()).sum();
+            let color = rgb(same_place[0].group.key.category.color(&self.program_colors));
+            let radius = 3.0 + (count as f32).ln() * 1.3;
+            painter.circle(end, radius, color, Stroke::new(1.5, map::OCEAN));
+            if count > 1 {
+                let at = end + vec2(radius + 3.0, -radius - 1.0);
+                shadowed(painter, at, Align2::LEFT_CENTER, &count.to_string(), 11.5, Color32::from_gray(225));
+            }
+            let is_hovered = hovered.is_some_and(|h| arcs[h].group.key.spot == same_place[0].group.key.spot);
+            if is_hovered || self.view.zoom > END_NAMES_ZOOM {
+                let name = same_place[0].group.place.name();
+                shadowed(painter, end + vec2(0.0, radius + 9.0), Align2::CENTER_CENTER, &name, 12.0, Color32::WHITE);
+            }
+        }
+    }
+
+    fn tooltip(&self, response: &egui::Response, arc: &DrawnArc, connections: &[Connection]) {
+        let mut lines: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for c in arc.group.members.iter().map(|i| &connections[*i]) {
+            *lines.entry((c.program(), c.kind.label())).or_default() += 1;
+        }
+        response.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_ui_at_pointer(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.strong(arc.group.place.name());
+            for ((program, kind), count) in lines.iter().take(8) {
+                ui.label(format!("{program}, {kind}{}", if *count > 1 { format!(" ×{count}") } else { String::new() }));
+            }
+        });
+    }
+
+    fn legend(&mut self, ui: &mut Ui, rect: Rect) {
+        let mut counts: BTreeMap<Category, (usize, bool)> = BTreeMap::new();
+        for c in self.connections.iter() {
+            if c.ended.is_none() && c.key.remote.is_some() && self.in_scope(c) && self.matches(c) {
+                let entry = counts.entry(Category::of(c, self.settings.color_by)).or_insert((0, true));
+                entry.0 += 1;
+                entry.1 &= c.key.transport == Transport::Udp;
+            }
+        }
+        if counts.is_empty() {
+            return;
+        }
+        // Solid lines first, then dashed ones, the most used on top.
+        let mut entries: Vec<_> = counts.into_iter().collect();
+        entries.sort_by_key(|(_, (count, udp))| (*udp, std::cmp::Reverse(*count)));
+        let height = entries.len().min(12) as f32 * 20.0 + 46.0;
+        let area = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - height - 10.0), vec2(190.0, height));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            egui::Frame::new().fill(PANEL.gamma_multiply(0.9)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new("solid = TCP, dashed = UDP").small().weak());
+                for (category, (count, udp)) in entries.into_iter().take(12) {
+                    self.legend_entry(ui, category, count, udp);
+                }
+            });
+        });
+    }
+
+    fn legend_entry(&mut self, ui: &mut Ui, category: Category, count: usize, udp: bool) {
+        let off = self.hidden.contains(&category);
+        let (rect, response) = ui.allocate_exact_size(vec2(174.0, 18.0), Sense::click());
+        let painter = ui.painter_at(rect);
+        if response.hovered() {
+            painter.rect_filled(rect, 3.0, Color32::from_white_alpha(14));
+        }
+        let color = rgb(category.color(&self.program_colors)).gamma_multiply(if off { 0.25 } else { 1.0 });
+        let text = Color32::from_gray(if off { 95 } else { 210 });
+        let y = rect.center().y;
+        let line = [pos2(rect.left() + 2.0, y), pos2(rect.left() + 26.0, y)];
+        if udp {
+            painter.extend(Shape::dashed_line(&line, Stroke::new(3.0, color), 6.0, 3.0));
+        } else {
+            painter.line_segment(line, Stroke::new(3.0, color));
+        }
+        let (name, hint) = match &category {
+            Category::Kind(kind) => (kind.label(), kind.explanation()),
+            Category::Program(Some(name)) => (name.as_str(), "Click to hide or show this program."),
+            Category::Program(None) => (
+                model::UNKNOWN,
+                "The system does not tell who owns these. Common for system services, no sign of danger.",
+            ),
+        };
+        paint_left(&painter, pos2(rect.left() + 33.0, y), one_line(name, FontId::proportional(12.5), text, 105.0));
+        painter.text(pos2(rect.right() - 4.0, y), Align2::RIGHT_CENTER, count, FontId::proportional(12.5), text);
+        let clicked = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked();
+        if clicked && !self.hidden.remove(&category) {
+            self.hidden.insert(category);
+        }
+    }
+
+    fn zoom_buttons(&mut self, ui: &mut Ui, rect: Rect) {
+        let mut zoom = None;
+        for (i, (label, factor)) in [("+", 1.6), ("−", 1.0 / 1.6), ("Fit", 0.0)].into_iter().enumerate() {
+            let at = Rect::from_min_size(rect.right_top() + vec2(-40.0, 10.0 + i as f32 * 33.0), vec2(30.0, 30.0));
+            if ui
+                .put(
+                    at,
+                    egui::Button::new(RichText::new(label).size(if factor == 0.0 { 12.0 } else { 16.0 })).fill(PANEL),
+                )
+                .clicked()
+            {
+                zoom = Some(factor);
+            }
+        }
+        match zoom {
+            Some(0.0) => self.view = View::default(),
+            Some(factor) => self.view.zoom_at(rect, rect.center(), factor),
+            None => {}
+        }
+    }
+}
+
+// Dialogs --------------------------------------------------------------------------------------------------------------
+
+impl App {
+    fn dialogs(&mut self, ctx: &Context) {
+        learn::show(ctx, &mut self.learn, &mut self.page);
+        if self.picker.is_some() {
+            self.pick_location(ctx);
+        } else if self.ask_database {
+            self.ask_for_database(ctx);
+        } else if self.about {
+            self.show_about(ctx);
+        }
+    }
+
+    fn pick_location(&mut self, ctx: &Context) {
+        let Some(picker) = &mut self.picker else { return };
+        let mut chosen = None;
+        let mut cancelled = false;
+        let first_time = self.home.is_none();
+        Modal::new(Id::unique("location")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Where are you?");
+            ui.label("The arcs start at this place. It is only stored on this computer, netglobe does not ask any online service for it.");
+            ui.add_space(6.0);
+            let edit = TextEdit::singleline(&mut picker.search).hint_text("City or country").desired_width(f32::INFINITY);
+            let response = ui.add(edit);
+            if picker.search.is_empty() && !response.has_focus() {
+                response.request_focus();
+            }
+            let found = find_cities(&picker.cities, &picker.search);
+            ScrollArea::vertical().max_height(260.0).min_scrolled_height(260.0).auto_shrink([false, false]).show(ui, |ui| {
+                for city in &found {
+                    if ui.selectable_label(false, format!("{}, {}", city.name, city.country)).clicked() {
+                        chosen = Some(Home { city: city.name.into(), country: city.country.into(), lat: city.lat, lon: city.lon });
+                    }
+                }
+                if found.is_empty() {
+                    ui.weak("Not in the list. Choose a bigger town nearby.");
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.weak("Your town is missing? A bigger one nearby is fine.");
+                if !first_time {
+                    cancelled = ui.button("Cancel").clicked();
+                }
+            });
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && let [city, ..] = found.as_slice() {
+                chosen = Some(Home { city: city.name.into(), country: city.country.into(), lat: city.lat, lon: city.lon });
+            }
+        });
+        if chosen.is_some() {
+            self.home = chosen.clone();
+            self.settings.home = chosen;
+            self.picker = None;
+            self.save();
+        } else if cancelled {
+            self.picker = None;
+        }
+    }
+
+    fn ask_for_database(&mut self, ctx: &Context) {
+        let mut answer = None;
+        Modal::new(Id::unique("database")).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.heading("Download the location database?");
+            ui.label(
+                "To draw servers on the map, netglobe needs a table that says which address is used where. It comes from \
+                 DB-IP and is looked up on this computer, so nobody learns which servers you use.",
+            );
+            ui.add_space(6.0);
+            ui.label("• About 65 MB from download.db-ip.com (cities and network owners)");
+            ui.label("• The only time netglobe itself uses the internet");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.label("• License:");
+                ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
+                ui.label("·");
+                ui.hyperlink_to("IP Geolocation by DB-IP", DB_IP);
+            });
+            ui.add_space(6.0);
+            ui.weak("Without it the list works, but there are no places and no arcs. You can load it later in the menu.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Download").strong()).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Not now").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = answer {
+            self.ask_database = false;
+            self.settings.database_declined = !yes;
+            self.save();
+            if yes {
+                self.download(ctx);
+            }
+        }
+    }
+
+    fn show_about(&mut self, ctx: &Context) {
+        let database = match &*lock(&self.shared.database) {
+            Some(d) if d.has_networks() => format!("DB-IP City Lite and ASN Lite, {}", d.month),
+            Some(d) => format!("DB-IP City Lite, {}", d.month),
+            None => "not installed".into(),
+        };
+        let mut close = false;
+        let modal = Modal::new(Id::unique("about")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(format!("netglobe {}", env!("CARGO_PKG_VERSION")));
+            ui.label("Shows which program talks to which server. It only watches: it blocks nothing, reads no contents and sends nothing anywhere.");
+            ui.add_space(6.0);
+            ui.hyperlink_to("Source code, MIT license", env!("CARGO_PKG_REPOSITORY"));
+            ui.hyperlink_to("IP Geolocation by DB-IP (CC BY 4.0)", DB_IP);
+            ui.hyperlink_to("Map: Natural Earth (public domain)", "https://www.naturalearthdata.com");
+            ui.weak(format!("Location database: {database}"));
+            ui.add_space(8.0);
+            close = ui.button("Close").clicked();
+        });
+        if close || modal.should_close() {
+            self.about = false;
+        }
+    }
+}
+
+/// Exact beginnings first, then bigger cities.
+fn find_cities<'a>(cities: &'a [City], search: &str) -> Vec<&'a City> {
+    let search = plain(search.trim());
+    let mut found: Vec<(u8, &City)> = cities
+        .iter()
+        .filter_map(|c| {
+            let (name, country) = (plain(c.name), plain(c.country));
+            let full = format!("{name}, {country}");
+            let quality = if name == search {
+                0
+            } else if name.starts_with(&search) || country.starts_with(&search) {
+                1
+            } else if full.contains(&search) {
+                2
+            } else {
+                return None;
+            };
+            Some((quality, c))
+        })
+        .collect();
+    found.sort_by_key(|(quality, c)| (*quality, std::cmp::Reverse(c.population)));
+    found.into_iter().take(60).map(|(_, c)| c).collect()
+}
+
+/// Lower case without the most common accents, so that "zurich" and "Zürich" find the same city.
+fn plain(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'è'..='ë' | 'ē' | 'ę' | 'ě' => 'e',
+            'ì'..='ï' | 'ī' | 'ı' => 'i',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ò'..='ö' | 'ø' | 'ō' | 'ő' => 'o',
+            'ś' | 'š' | 'ş' | 'ș' => 's',
+            'ù'..='ü' | 'ū' | 'ů' | 'ű' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            'ł' => 'l',
+            'ř' => 'r',
+            c => c,
+        })
+        .collect()
+}
+
+// Helpers --------------------------------------------------------------------------------------------------------------
+
+const ACCENT: Color32 = Color32::from_rgb(110, 190, 255);
+const AMBER: Color32 = Color32::from_rgb(240, 190, 90);
+const PANEL: Color32 = Color32::from_rgb(16, 23, 34);
+
+fn style(ctx: &Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        s.visuals.panel_fill = PANEL;
+        s.visuals.window_fill = Color32::from_rgb(20, 28, 41);
+        s.visuals.extreme_bg_color = Color32::from_rgb(9, 14, 22);
+        s.visuals.selection.bg_fill = Color32::from_rgb(34, 80, 122);
+        s.visuals.hyperlink_color = ACCENT;
+        s.visuals.override_text_color = Some(Color32::from_gray(212));
+        s.spacing.item_spacing = vec2(8.0, 4.0);
+    });
+}
+
+fn rgb([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+fn address((ip, port): (std::net::IpAddr, u16)) -> String {
+    std::net::SocketAddr::new(ip, port).to_string()
+}
+
+fn duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Text on a single line, cut with "…" at `width`.
+pub fn one_line(text: &str, font: FontId, color: Color32, width: f32) -> LayoutJob {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
+    job
+}
+
+fn paint_left(painter: &egui::Painter, at: Pos2, job: LayoutJob) {
+    let galley = painter.layout_job(job);
+    painter.galley(at - vec2(0.0, galley.size().y / 2.0), galley, Color32::WHITE);
+}
+
+fn shadowed(painter: &egui::Painter, at: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
+    for offset in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0)] {
+        painter.text(at + offset, align, text, FontId::proportional(size), map::OCEAN);
+    }
+    painter.text(at, align, text, FontId::proportional(size), color);
+}
+
+/// Name of the protocol in its color. Returns the covered area.
+fn badge(painter: &egui::Painter, right_center: Pos2, c: &Connection, opacity: f32) -> Rect {
+    let color = rgb(c.kind.color()).gamma_multiply(opacity);
+    let text = match c.kind {
+        services::Kind::OtherTcp | services::Kind::OtherUdp => c.key.transport.label().to_owned(),
+        kind => format!("{} · {}", c.key.transport.label(), kind.label()),
+    };
+    let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), color);
+    let size = galley.size() + vec2(10.0, 4.0);
+    let rect = Rect::from_min_size(right_center - vec2(size.x, size.y / 2.0), size);
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        color.gamma_multiply(0.12),
+        Stroke::new(1.0, color.gamma_multiply(0.5)),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + vec2(5.0, 2.0), galley, color);
+    rect
+}
+
+/// Point at the fraction `t` of the number of segments, which is close enough to the length here.
+fn point_at(points: &[Pos2], t: f32) -> Pos2 {
+    let position = t.clamp(0.0, 1.0) * (points.len() - 1) as f32;
+    let index = (position as usize).min(points.len() - 2);
+    points[index].lerp(points[index + 1], position - index as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn city_search() {
+        let cities = map::cities();
+        let first = |s: &str| find_cities(&cities, s).first().map(|c| (c.name, c.country));
+        assert_eq!(first("berlin"), Some(("Berlin", "Germany")));
+        assert_eq!(first("ZÜRICH"), first("zurich"));
+        assert_eq!(first("zurich").unwrap().1, "Switzerland");
+        assert!(find_cities(&cities, "austria").iter().any(|c| c.name == "Vienna"));
+        assert!(find_cities(&cities, "qqqq").is_empty());
+    }
+
+    #[test]
+    fn search_and_formatting() {
+        let mut tracker = model::Tracker::default();
+        let all = tracker.update(crate::demo::sockets(1), Instant::now(), crate::demo::locate);
+        let count = |s: &str| all.iter().filter(|c| matches_search(c, s)).count();
+        assert_eq!(count(""), all.len());
+        assert_eq!(count("SPOTIFY"), 1);
+        assert!(count("firefox frankfurt") >= 6);
+        assert_eq!(count("spotify frankfurt"), 0);
+        assert_eq!(count("9150"), 1);
+        assert_eq!(duration(Duration::from_secs(59)), "59s");
+        assert_eq!(duration(Duration::from_secs(61)), "1m 01s");
+        assert_eq!(duration(Duration::from_secs(7260)), "2h 01m");
+    }
+
+    #[test]
+    fn light_moves_from_start_to_end() {
+        let points = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(3.0, 0.0)];
+        assert_eq!(point_at(&points, 0.0), points[0]);
+        assert_eq!(point_at(&points, 0.75), pos2(2.0, 0.0));
+        assert_eq!(point_at(&points, 1.0), points[2]);
+    }
+}

@@ -1,0 +1,44 @@
+[package]
+name = "netglobe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "See live on a world map which program on your PC talks to which server"
+repository = "https://github.com/hitzjano/netglobe"
+readme = "README.md"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "links"] }
+earcut = "0.4"
+flate2 = "1"
+maxminddb = { version = "0.35", features = ["mmap"] }
+netstat2 = "0.11.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+ureq = "3.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Windows machines without a graphics driver (VMs, remote desktop) have no usable OpenGL, so use Direct3D there.
+[target.'cfg(windows)'.dependencies.eframe]
+version = "0.38.1"
+default-features = false
+features = ["wgpu"]
+
+[target.'cfg(not(windows))'.dependencies.eframe]
+version = "0.38.1"
+default-features = false
+features = ["glow", "wayland", "x11"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
