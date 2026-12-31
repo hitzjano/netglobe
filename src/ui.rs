@@ -371,7 +371,7 @@ impl App {
         let connections = rows.iter().filter(|r| matches!(r, Row::Connection(_))).count();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong(format!("{connections} connections"));
+            ui.strong(format!("{connections} connection{}", if connections == 1 { "" } else { "s" }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.selectable_value(&mut self.sort, Sort::Program, "By program");
                 ui.selectable_value(&mut self.sort, Sort::Newest, "Newest");
@@ -639,7 +639,7 @@ impl App {
         let response = ui.interact(rect, Id::unique("map"), Sense::click_and_drag());
         self.navigate(ui, rect, &response);
         let painter = ui.painter_at(rect);
-        painter.add(self.map.shape(self.view, rect, ui.ctx().pixels_per_point()));
+        painter.add(self.map.shape(ui.ctx(), self.view, rect));
 
         let connections = self.connections.clone();
         let shown = connections.iter().enumerate().filter(|(_, c)| self.visible(c));

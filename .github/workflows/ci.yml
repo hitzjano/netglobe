@@ -1,0 +1,110 @@
+name: CI
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    # The oldest runner, so that the program also runs on older distributions (glibc 2.35).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Capture real connections
+        run: |
+          curl -sN --limit-rate 1k https://github.com/hitzjano -o /dev/null & sleep 1
+          target/release/netglobe --console --once
+      - name: Open the window
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb libgl1-mesa-dri libegl1 libxkbcommon-x11-0 desktop-file-utils shellcheck
+          xvfb-run -a sh -c 'timeout 10 target/release/netglobe --demo' || [ $? = 124 ]
+      - name: Test the installer
+        run: |
+          shellcheck install.sh tests/install.sh
+          tests/install.sh target/release/netglobe
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/netglobe dist/netglobe-linux-x86_64
+          cp assets/icon.png dist/netglobe.png
+          cd dist && sha256sum netglobe-linux-x86_64 | tee netglobe-linux-x86_64.sha256
+          echo "Newest glibc symbol: $(objdump -T netglobe-linux-x86_64 | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+      - uses: actions/upload-artifact@v7
+        with: { name: dist-linux, path: dist }
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt --no-self-update; rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Capture real connections
+        shell: bash
+        run: target/release/netglobe.exe --console --once | tee out.txt && grep -q PROGRAM out.txt
+      - name: Test the installer
+        shell: powershell # Windows PowerShell 5.1, as on every fresh Windows
+        timeout-minutes: 5
+        run: tests/install.ps1 -Exe target/release/netglobe.exe
+      - name: Package
+        run: |
+          New-Item dist -ItemType Directory | Out-Null
+          $name = 'netglobe-windows-x86_64.exe'
+          Copy-Item target/release/netglobe.exe "dist/$name"
+          "$((Get-FileHash "dist/$name").Hash.ToLower())  $name" | Set-Content "dist/$name.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v7
+        with: { name: dist-windows, path: dist }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare tag and version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v8
+        with: { pattern: dist-*, merge-multiple: true, path: dist }
+      - run: cd dist && sha256sum -c netglobe-linux-x86_64.sha256 && tr -d '\r' < netglobe-windows-x86_64.exe.sha256 | sha256sum -c
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --title "netglobe $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # The commands from the README with the published release
+  verify-linux:
+    needs: release
+    runs-on: ubuntu-22.04
+    steps:
+      - run: |
+          curl -fsSL https://raw.githubusercontent.com/hitzjano/netglobe/main/install.sh | sh
+          "$HOME/.local/bin/netglobe" --console --once
+  verify-windows:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - shell: powershell
+        run: |
+          irm https://raw.githubusercontent.com/hitzjano/netglobe/main/install.ps1 | iex
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\netglobe\netglobe.exe" -PassThru
+          Start-Sleep 5
+          if ($p.HasExited) { throw "netglobe ended with $($p.ExitCode)" }
+          Stop-Process $p.Id

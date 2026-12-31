@@ -1,9 +1,11 @@
-//! The background map: Natural Earth countries, turned into triangles once and into screen meshes when the view changes.
+//! The background map: Natural Earth countries. While the view moves it is drawn as triangles. As soon as it rests, it
+//! becomes a picture, because drawing 70,000 corners again in every frame would be a waste.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
-use eframe::egui::{Color32, Pos2, Rect, Shape, Vec2};
+use eframe::egui::{Color32, ColorImage, Context, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2, pos2};
 
 use crate::projection::{View, project};
 
@@ -58,35 +60,114 @@ pub struct Map {
     coarse: Vec<Polygon>,
     detailed: Vec<Polygon>,
     pub countries: Vec<Label>,
-    cached: Option<(View, Rect, f32, Arc<Mesh>)>,
+    mesh: Option<(Frame, Arc<Mesh>)>,
+    picture: Option<(Frame, TextureHandle)>,
+    /// Since when the view has not changed.
+    still: Option<(Frame, Instant)>,
 }
+
+/// Everything the look of the map depends on.
+#[derive(Clone, Copy, PartialEq)]
+struct Frame {
+    view: View,
+    rect: Rect,
+    pixels_per_point: f32,
+}
+
+/// The view has to rest this long before the picture is made.
+const REST: Duration = Duration::from_millis(250);
 
 impl Map {
     pub fn new() -> Self {
         let (coarse, countries) = load(include_bytes!("../assets/world_110m.bin"));
         let (detailed, _) = load(include_bytes!("../assets/world_50m.bin"));
-        Self { coarse, detailed, countries, cached: None }
+        Self { coarse, detailed, countries, mesh: None, picture: None, still: None }
     }
 
-    /// The map as one mesh. It is kept until the view, window or display scale changes.
-    pub fn shape(&mut self, view: View, rect: Rect, pixels_per_point: f32) -> Shape {
-        if let Some((v, r, p, mesh)) = &self.cached
-            && (*v, *r, *p) == (view, rect, pixels_per_point)
-        {
-            return Shape::Mesh(mesh.clone());
+    pub fn shape(&mut self, ctx: &Context, view: View, rect: Rect) -> Shape {
+        // Whole pixels, otherwise the picture would be blurred.
+        let pixels_per_point = ctx.pixels_per_point();
+        let snap = |p: Pos2| (p.to_vec2() * pixels_per_point).round().to_pos2() / pixels_per_point;
+        let frame = Frame { view, rect: Rect::from_min_max(snap(rect.min), snap(rect.max)), pixels_per_point };
+        let since = match self.still {
+            Some((f, since)) if f == frame => since,
+            _ => {
+                self.still = Some((frame, Instant::now()));
+                ctx.request_repaint_after(REST + Duration::from_millis(10));
+                Instant::now()
+            }
+        };
+        if since.elapsed() >= REST && self.picture.as_ref().is_none_or(|(f, _)| *f != frame) {
+            self.picture = rasterize(self.polygons(view), frame)
+                .map(|image| (frame, ctx.load_texture("map", image, TextureOptions::NEAREST)));
+            self.mesh = None;
         }
-        let polygons = if view.zoom < DETAIL_ZOOM { &self.coarse } else { &self.detailed };
-        let mesh = Arc::new(build(polygons, view, rect, pixels_per_point));
-        self.cached = Some((view, rect, pixels_per_point, mesh.clone()));
-        Shape::Mesh(mesh)
+        match &self.picture {
+            Some((f, texture)) if *f == frame => {
+                let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                Shape::image(texture.id(), frame.rect, whole, Color32::WHITE)
+            }
+            _ => Shape::Mesh(self.mesh(frame)),
+        }
+    }
+
+    fn polygons(&self, view: View) -> &[Polygon] {
+        if view.zoom < DETAIL_ZOOM { &self.coarse } else { &self.detailed }
+    }
+
+    fn mesh(&mut self, frame: Frame) -> Arc<Mesh> {
+        match &self.mesh {
+            Some((f, mesh)) if *f == frame => mesh.clone(),
+            _ => {
+                let mesh = Arc::new(build(self.polygons(frame.view), frame));
+                self.mesh = Some((frame, mesh.clone()));
+                mesh
+            }
+        }
     }
 }
 
-fn build(polygons: &[Polygon], view: View, rect: Rect, pixels_per_point: f32) -> Mesh {
+/// Outlines that touch the visible part.
+fn shown(polygons: &[Polygon], Frame { view, rect, .. }: Frame) -> impl Iterator<Item = &Polygon> {
     let visible = Rect::from_min_max(view.to_world(rect, rect.min), view.to_world(rect, rect.max));
-    let shown = || polygons.iter().filter(|p| p.bounds.intersects(visible));
+    polygons.iter().filter(move |p| p.bounds.intersects(visible))
+}
+
+fn rasterize(polygons: &[Polygon], frame: Frame) -> Option<ColorImage> {
+    let Frame { view, rect, pixels_per_point } = frame;
+    let size = (rect.size() * pixels_per_point).round();
+    let mut pixmap = tiny_skia::Pixmap::new(size.x as u32, size.y as u32)?;
+    let paint = |c: Color32| {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(c.r(), c.g(), c.b(), 255);
+        paint
+    };
+    pixmap.fill(tiny_skia::Color::from_rgba8(OCEAN.r(), OCEAN.g(), OCEAN.b(), 255));
+    let mut path = tiny_skia::PathBuilder::new();
+    for p in shown(polygons, frame) {
+        let mut start = 0;
+        for end in &p.ring_ends {
+            for (i, w) in p.points[start..*end].iter().enumerate() {
+                let at = (view.to_screen(rect, *w) - rect.min) * pixels_per_point;
+                if i == 0 { path.move_to(at.x, at.y) } else { path.line_to(at.x, at.y) }
+            }
+            path.close();
+            start = *end;
+        }
+    }
+    if let Some(path) = path.finish() {
+        let same = tiny_skia::Transform::identity();
+        pixmap.fill_path(&path, &paint(LAND), tiny_skia::FillRule::EvenOdd, same, None);
+        let stroke = tiny_skia::Stroke { width: 1.0, ..Default::default() };
+        pixmap.stroke_path(&path, &paint(BORDER), &stroke, same, None);
+    }
+    Some(ColorImage::from_rgba_premultiplied([size.x as usize, size.y as usize], pixmap.data()))
+}
+
+fn build(polygons: &[Polygon], frame: Frame) -> Mesh {
+    let Frame { view, rect, pixels_per_point } = frame;
     let mut mesh = Mesh::default();
-    for p in shown() {
+    for p in shown(polygons, frame) {
         let base = mesh.vertices.len() as u32;
         mesh.vertices.extend(p.points.iter().map(|w| Vertex {
             pos: view.to_screen(rect, *w),
@@ -95,7 +176,7 @@ fn build(polygons: &[Polygon], view: View, rect: Rect, pixels_per_point: f32) ->
         }));
         mesh.indices.extend(p.triangles.iter().map(|i| base + i));
     }
-    for p in shown() {
+    for p in shown(polygons, frame) {
         let mut start = 0;
         for end in &p.ring_ends {
             outline(p.points[start..*end].iter().map(|w| view.to_screen(rect, *w)), 1.0 / pixels_per_point, &mut mesh);
@@ -188,7 +269,6 @@ pub fn level(view: View, rect: Rect) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::pos2;
 
     fn contains(polygons: &[Polygon], lon: f64, lat: f64) -> bool {
         let p = project(lon, lat);
@@ -218,19 +298,28 @@ mod tests {
     }
 
     #[test]
-    fn mesh_is_valid_and_cached() {
-        let mut map = Map::new();
+    fn mesh_and_picture_match() {
+        let map = Map::new();
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 700.0));
         for zoom in [1.0, 3.0, 40.0] {
             let view = View { center: project(8.5, 47.4), zoom };
-            let (Shape::Mesh(a), Shape::Mesh(b)) = (map.shape(view, rect, 1.0), map.shape(view, rect, 1.0)) else {
-                panic!()
-            };
-            assert!(a.is_valid() && !a.is_empty() && Arc::ptr_eq(&a, &b));
-            // Border lines are thin, so no triangle may stretch far beyond the land.
-            let land = map.coarse.iter().chain(&map.detailed).map(|p| p.bounds).reduce(Rect::union).unwrap();
-            let limit = Rect::from_min_max(view.to_screen(rect, land.min), view.to_screen(rect, land.max)).expand(5.0);
-            assert!(a.vertices.iter().all(|v| limit.contains(v.pos)));
+            let frame = Frame { view, rect, pixels_per_point: 1.0 };
+            let mesh = build(map.polygons(view), frame);
+            assert!(mesh.is_valid() && !mesh.is_empty());
+            // Border lines are thin, so no triangle may stretch beyond the land.
+            let land = map.polygons(view).iter().map(|p| p.bounds).reduce(Rect::union).unwrap();
+            let limit = Rect::from_min_max(view.to_screen(rect, land.min), view.to_screen(rect, land.max)).expand(2.0);
+            assert!(mesh.vertices.iter().all(|v| limit.contains(v.pos)));
+
+            let image = rasterize(map.polygons(view), frame).unwrap();
+            assert_eq!(image.size(), [900, 700]);
+            for (lon, lat, color) in [(7.9, 47.0, LAND), (9.5, 47.5, LAND), (3.0, 56.5, OCEAN), (-30.0, 45.0, OCEAN)] {
+                let at = view.to_screen(rect, project(lon, lat));
+                if rect.shrink(1.0).contains(at) {
+                    let pixel = image[(at.x as usize, at.y as usize)];
+                    assert!(pixel == color || pixel != OCEAN && color == LAND, "{lon} {lat} at zoom {zoom}: {pixel:?}");
+                }
+            }
         }
     }
 
