@@ -7,6 +7,7 @@ mod demo;
 mod geo;
 mod globe;
 mod ipfilter;
+mod laser;
 mod learn;
 mod map;
 mod model;

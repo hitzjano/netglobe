@@ -45,17 +45,18 @@ impl Kind {
         }
     }
 
+    /// Blue and red are missing here, they stand for local and external.
     pub fn color(self) -> [u8; 3] {
         match self {
-            Kind::Https => [74, 163, 255],
+            Kind::Https => [70, 225, 240],
             Kind::Http => [255, 138, 61],
             Kind::Quic => [200, 112, 255],
             Kind::Dns => [255, 214, 64],
-            Kind::Remote => [255, 98, 110],
+            Kind::Remote => [245, 240, 250],
             Kind::Mail => [240, 180, 150],
-            Kind::Realtime => [64, 224, 190],
-            Kind::Vpn => [120, 230, 90],
-            Kind::OtherTcp => [150, 190, 220],
+            Kind::Realtime => [40, 200, 140],
+            Kind::Vpn => [165, 235, 70],
+            Kind::OtherTcp => [140, 155, 175],
             Kind::OtherUdp => [255, 130, 200],
         }
     }

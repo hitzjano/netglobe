@@ -15,9 +15,10 @@ use eframe::egui::{
 use crate::capture::{State, Transport};
 use crate::geo::{self, GeoDb};
 use crate::ipfilter::Scope;
+use crate::laser;
 use crate::learn::{self, Page};
 use crate::map::{self, City, Map};
-use crate::model::{self, Category, ColorBy, Connection, Group, GroupKey, ProgramColors};
+use crate::model::{self, Category, ColorBy, Connection, Group, GroupKey, ProgramColors, Side};
 use crate::projection::{self, Camera, Globe, View};
 use crate::services::{self, Kind};
 use crate::settings::{Home, Settings, Theme};
@@ -45,7 +46,8 @@ enum Sort {
 /// Which kinds of traffic are shown.
 #[derive(Clone, Default, PartialEq)]
 struct TrafficFilter {
-    /// `None` for both.
+    /// Each `None` for both.
+    side: Option<Side>,
     transport: Option<Transport>,
     /// Empty for all.
     kinds: BTreeSet<Kind>,
@@ -53,7 +55,11 @@ struct TrafficFilter {
 
 impl TrafficFilter {
     fn allows(&self, c: &Connection) -> bool {
-        self.transport.is_none_or(|t| t == c.key.transport) && self.allows_kind(c.kind)
+        self.transport.is_none_or(|t| t == c.key.transport) && self.allows_side(c) && self.allows_kind(c.kind)
+    }
+
+    fn allows_side(&self, c: &Connection) -> bool {
+        self.side.is_none_or(|s| s == Side::of(c.scope))
     }
 
     fn allows_kind(&self, kind: Kind) -> bool {
@@ -68,11 +74,13 @@ impl TrafficFilter {
 
     fn label(&self) -> String {
         let kinds: Vec<&str> = self.kinds.iter().map(|k| k.label()).collect();
-        match (self.transport, kinds.as_slice()) {
-            (None, []) => "All traffic".into(),
-            (Some(t), []) => format!("Only {}", t.label()),
-            (None, [..]) => kinds.join(", "),
-            (Some(t), [..]) => format!("{}: {}", t.label(), kinds.join(", ")),
+        let side = self.side.map(Side::label);
+        let rough: Vec<&str> = side.into_iter().chain(self.transport.map(Transport::label)).collect();
+        match (rough.join(" "), kinds.join(", ")) {
+            (rough, kinds) if rough.is_empty() && kinds.is_empty() => "All traffic".into(),
+            (rough, kinds) if kinds.is_empty() => format!("Only {rough}"),
+            (rough, kinds) if rough.is_empty() => kinds,
+            (rough, kinds) => format!("{rough}: {kinds}"),
         }
     }
 }
@@ -200,14 +208,16 @@ impl App {
     }
 
     fn color(&self, c: &Connection) -> Color32 {
-        rgb(Category::of(c, self.settings.color_by).color(&self.program_colors))
+        rgb(Category::of(c, self.settings.colors).color(&self.program_colors))
     }
 
     fn in_scope(&self, c: &Connection) -> bool {
         match c.scope {
             Scope::Public => true,
-            Scope::Local | Scope::Multicast => self.settings.show_local,
-            Scope::Loopback | Scope::Reserved => false,
+            Scope::Local | Scope::Multicast | Scope::Loopback => {
+                self.settings.show_local || self.traffic.side == Some(Side::Local)
+            }
+            Scope::Reserved => false,
         }
     }
 
@@ -238,7 +248,9 @@ impl App {
         if self.settings.show_unknown_peers {
             let mut sockets: BTreeMap<(Option<String>, Option<u32>), Vec<u16>> = BTreeMap::new();
             for c in self.connections.iter() {
-                if c.key.remote.is_none()
+                // Nobody knows whether these are local or external.
+                if self.traffic.side.is_none()
+                    && c.key.remote.is_none()
                     && c.ended.is_none()
                     && c.scope != Scope::Loopback
                     && self.matches(c)
@@ -261,7 +273,7 @@ impl App {
             Some(Selection::Connection(id)) => c.id == *id,
             Some(Selection::Group(key)) => {
                 c.geo.place.as_ref().is_some_and(|p| model::spot(p) == key.spot)
-                    && Category::of(c, self.settings.color_by) == key.category
+                    && Category::of(c, self.settings.colors) == key.category
             }
             None => false,
         }
@@ -342,10 +354,12 @@ impl App {
             self.traffic_menu(ui);
             ui.separator();
             ui.label("Color:");
-            let before = self.settings.color_by;
-            ui.selectable_value(&mut self.settings.color_by, ColorBy::Protocol, "Protocol");
-            ui.selectable_value(&mut self.settings.color_by, ColorBy::Program, "Program");
-            if before != self.settings.color_by {
+            let before = self.settings.colors;
+            ui.selectable_value(&mut self.settings.colors, ColorBy::Side, "Local/external")
+                .on_hover_text("Blue: this PC and your home network. Red: the internet.");
+            ui.selectable_value(&mut self.settings.colors, ColorBy::Protocol, "Protocol");
+            ui.selectable_value(&mut self.settings.colors, ColorBy::Program, "Program");
+            if before != self.settings.colors {
                 if matches!(self.selected, Some(Selection::Group(_))) {
                     self.selected = None;
                 }
@@ -393,12 +407,18 @@ impl App {
         let filter = &mut self.traffic;
         ComboBox::from_id_salt("traffic")
             .width(130.0)
-            .height(420.0)
+            .height(520.0)
             .truncate()
             .selected_text(filter.label())
             // Stay open, so that several kinds can be chosen.
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
+                ui.radio_value(&mut filter.side, None, "Local and external");
+                for side in [Side::External, Side::Local] {
+                    let text = RichText::new(format!("Only {}", side.label().to_lowercase())).color(rgb(side.color()));
+                    ui.radio_value(&mut filter.side, Some(side), text);
+                }
+                ui.separator();
                 ui.radio_value(&mut filter.transport, None, "TCP and UDP");
                 ui.radio_value(&mut filter.transport, Some(Transport::Tcp), "Only TCP");
                 ui.radio_value(&mut filter.transport, Some(Transport::Udp), "Only UDP");
@@ -419,7 +439,7 @@ impl App {
 
     fn menu(&mut self, ui: &mut Ui) {
         let before = self.settings.clone();
-        ui.checkbox(&mut self.settings.show_local, "Show local network in the list");
+        ui.checkbox(&mut self.settings.show_local, "Show local connections in the list");
         ui.checkbox(&mut self.settings.show_unknown_peers, "Show UDP with hidden destination");
         let mut animate = self.animate();
         let checkbox = ui.checkbox(&mut animate, "Animate arcs");
@@ -472,10 +492,10 @@ impl App {
             ui.weak("This computer:").on_hover_text(
                 "netglobe only sees the connections of the computer it runs on, not those of other devices in your home.",
             );
-            ui.label(format!("{} TCP", count(Transport::Tcp)));
-            ui.label(format!("{} UDP", count(Transport::Udp)));
-            let local = alive().filter(|c| matches!(c.scope, Scope::Local | Scope::Multicast)).count();
-            ui.weak(format!("{local} to the local network"));
+            let external = format!("{} TCP and {} UDP external", count(Transport::Tcp), count(Transport::Udp));
+            ui.colored_label(rgb(Side::External.color()), external);
+            let local = alive().filter(|c| Side::of(c.scope) == Side::Local).count();
+            ui.colored_label(rgb(Side::Local.color()), format!("{local} local"));
             let failed = match &*lock(&self.shared.download) {
                 Download::Running(p) => {
                     let (received, total) = (p.received.load(Relaxed) as f32, p.total.load(Relaxed) as f32);
@@ -557,16 +577,17 @@ impl App {
         }
         // Somebody who filters for SSH is probably looking for the computer next door.
         let local = |c: &&Connection| {
-            matches!(c.scope, Scope::Local | Scope::Multicast)
+            Side::of(c.scope) == Side::Local
                 && c.key.remote.is_some()
                 && c.ended.is_none()
                 && self.matches(c)
                 && self.traffic.allows(c)
         };
-        let hidden = if self.settings.show_local { 0 } else { self.connections.iter().filter(local).count() };
+        let shown = self.settings.show_local || self.traffic.side.is_some();
+        let hidden = if shown { 0 } else { self.connections.iter().filter(local).count() };
         if filtered && hidden > 0 {
             ui.horizontal(|ui| {
-                ui.colored_label(AMBER, format!("{hidden} more in your local network"));
+                ui.colored_label(AMBER, format!("{hidden} more local"));
                 if ui.small_button("Show").clicked() {
                     self.settings.show_local = true;
                     self.save();
@@ -634,6 +655,7 @@ impl App {
         let place = match (&c.geo.place, c.scope) {
             (Some(place), _) => place.name(),
             (None, Scope::Public) => "unknown place".into(),
+            (None, Scope::Loopback) => "this PC".into(),
             (None, _) => "local network".into(),
         };
         let place = painter.layout_job(one_line(&place, small.clone(), faint, rect.width() * 0.48));
@@ -710,7 +732,7 @@ impl App {
         ui.label(story(c));
         let network = c.geo.network.as_deref().unwrap_or("Server");
         if c.scope == Scope::Public {
-            learn::journey(ui, ["Your PC", "Router", "Provider", network], c.kind);
+            learn::journey(ui, ["Your PC", "Router", "Provider", network]);
         }
         ui.label(RichText::new(c.kind.label()).strong().color(rgb(c.kind.color())));
         ui.label(c.kind.explanation());
@@ -718,6 +740,11 @@ impl App {
         Grid::new("details").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
             let mut line = |name: &str, value: String, hint: &str| {
                 ui.weak(name).on_hover_text(hint);
+                let value = match name {
+                    "This PC" => RichText::new(value).color(rgb(Side::Local.color())),
+                    "Other side" => RichText::new(value).color(rgb(Side::of(c.scope).color())),
+                    _ => RichText::new(value),
+                };
                 ui.add(egui::Label::new(value).wrap()).on_hover_text(hint);
                 ui.end_row();
             };
@@ -857,19 +884,20 @@ struct DrawnArc {
 
 impl DrawnArc {
     /// The parts of the line in front of the globe.
-    fn parts(&self) -> impl Iterator<Item = &[Pos2]> {
+    fn parts(&self) -> impl Iterator<Item = (usize, &[Pos2])> {
         let mut start = 0;
         self.seen.chunk_by(|a, b| a == b).filter_map(move |run| {
-            let part = &self.points[start..start + run.len()];
+            let from = start;
             start += run.len();
-            (run[0] && part.len() > 1).then_some(part)
+            let part = &self.points[from..start];
+            (run[0] && part.len() > 1).then_some((from, part))
         })
     }
 
     fn distance(&self, p: Pos2) -> f32 {
         // The end point is a better target than the line, because all lines meet at home.
         let end = self.end.map_or(f32::INFINITY, |e| e.distance(p) - 4.0);
-        self.parts().map(|part| projection::distance_to(part, p)).fold(end, f32::min)
+        self.parts().map(|(_, part)| projection::distance_to(part, p)).fold(end, f32::min)
     }
 }
 
@@ -884,7 +912,7 @@ impl App {
 
         let connections = self.connections.clone();
         let shown = connections.iter().enumerate().filter(|(_, c)| self.visible(c));
-        let groups = model::group(shown, self.settings.color_by);
+        let groups = model::group(shown, self.settings.colors);
         let home = self.home.as_ref().map(|h| (h.lon, h.lat));
         let arcs: Vec<DrawnArc> = groups
             .into_iter()
@@ -926,7 +954,9 @@ impl App {
         if let Some((h, facing)) = home.map(|h| camera.place(rect, h.0, h.1))
             && facing > 0.0
         {
-            painter.circle(h, 4.0, Color32::WHITE, Stroke::new(3.0, Color32::from_white_alpha(60)));
+            let blue = rgb(Side::Local.color());
+            painter.circle_filled(h, 9.0, blue.gamma_multiply(0.35));
+            painter.circle(h, 4.0, Color32::WHITE, Stroke::new(2.5, blue));
         }
         if let Some(arc) = hovered.map(|i| &arcs[i]) {
             self.tooltip(&response, arc, &connections);
@@ -1091,45 +1121,34 @@ impl App {
                 0.25
             };
         let night = self.night();
-        let mut color = rgb(arc.group.key.category.color(&self.program_colors));
-        if night {
-            color = color.lerp_to_gamma(Color32::WHITE, 0.3);
-        }
-        let width = if night { 2.6 } else { 1.3 }
-            + (arc.group.members.len() as f32).ln() * 0.45
-            + if highlighted { 1.2 } else { 0.0 };
-
-        let halo = strength * (0.10 + 0.45 * glow + if highlighted { 0.18 } else { 0.0 });
-        for part in arc.parts() {
-            if night {
-                // A dark edge, otherwise the colors drown in the green.
-                let edge = Color32::from_black_alpha((225.0 * strength) as u8);
-                painter.line(part.to_vec(), Stroke::new(width + 5.0, edge));
-            } else {
-                painter.line(part.to_vec(), Stroke::new(width + 5.0 + 4.0 * glow, color.gamma_multiply(halo)));
-            }
-        }
-        let base = if night { 1.0 } else { 0.62 };
-        let bright = base + (1.0 - base) * glow.max(f32::from(highlighted));
-        let line = Stroke::new(width, color.gamma_multiply(strength * bright));
-        for part in arc.parts() {
+        let color = rgb(arc.group.key.category.color(&self.program_colors));
+        // Blue at this PC, and on the way it becomes red.
+        let start = if self.settings.colors == ColorBy::Side { rgb(Side::Local.color()) } else { color };
+        let last = (arc.points.len() - 1) as f32;
+        // Over violet, because the plain mixture of blue and red is a dull gray.
+        let middle = if start == color { color } else { Color32::from_rgb(205, 50, 245) };
+        let tint = |t: f32| {
+            let t = ((t - 0.15) / 0.6).clamp(0.0, 1.0);
+            if t < 0.5 { start.lerp_to_gamma(middle, t * 2.0) } else { middle.lerp_to_gamma(color, t * 2.0 - 1.0) }
+        };
+        let size = 1.0 + (arc.group.members.len() as f32).ln() * 0.12 + if highlighted { 0.5 } else { 0.0 };
+        let look = laser::Look { size, opacity: strength, glow: 1.0 + glow, on_bright: night };
+        let mut mesh = egui::Mesh::default();
+        for (from, part) in arc.parts() {
+            let line: Vec<laser::Point> =
+                part.iter().enumerate().map(|(i, p)| (*p, tint((from + i) as f32 / last))).collect();
             if arc.group.only_udp {
                 // UDP: separate packets that hurry along.
-                let offset = if arc.group.only_incoming { time * 22.0 } else { -time * 22.0 };
-                painter.extend(Shape::dashed_line_with_offset(
-                    part,
-                    line,
-                    &[7.0],
-                    &[6.0],
-                    offset.rem_euclid(13.0) as f32 - 13.0,
-                ));
+                let shift = if arc.group.only_incoming { -time * 22.0 } else { time * 22.0 };
+                for dash in laser::dashes(&line, 9.0, 7.0, shift.rem_euclid(16.0) as f32) {
+                    laser::beam(&dash, &look, &mut mesh);
+                }
             } else {
-                painter.line(part.to_vec(), line);
+                laser::beam(&line, &look, &mut mesh);
             }
         }
-        if night {
-            arrow_heads(painter, arc, width, color.gamma_multiply(strength), strength);
-        }
+        painter.add(Shape::mesh(mesh));
+        arrow_heads(painter, arc, size, tint, strength, night);
         if self.animate() {
             // Different start times, so that the lights do not move in step.
             let shift = f64::from((arc.group.key.spot.0 * 37 + arc.group.key.spot.1 * 17).rem_euclid(100)) / 100.0;
@@ -1143,8 +1162,8 @@ impl App {
                     continue;
                 }
                 let at = point_at(&arc.points, t);
-                painter.circle_filled(at, width * 2.6, color.gamma_multiply(0.25 * strength));
-                painter.circle_filled(at, width * 1.1, Color32::WHITE.gamma_multiply(0.9 * strength));
+                painter.circle_filled(at, 4.5 * size, tint(t).gamma_multiply(0.35 * strength));
+                painter.circle_filled(at, 1.9 * size, Color32::WHITE.gamma_multiply(0.9 * strength));
             }
         }
         if glow > 0.0
@@ -1227,12 +1246,22 @@ impl App {
         let mut counts: BTreeMap<Category, (usize, bool)> = BTreeMap::new();
         for c in self.connections.iter() {
             // What the legend itself switches stays listed, otherwise it could not be switched back.
-            let allowed = match self.settings.color_by {
-                ColorBy::Protocol => self.matches(c) && self.traffic.transport.is_none_or(|t| t == c.key.transport),
+            let by_side = self.settings.colors == ColorBy::Side;
+            let allowed = match self.settings.colors {
+                ColorBy::Side => self.matches(c) && self.traffic.allows_kind(c.kind),
+                ColorBy::Protocol => {
+                    self.matches(c)
+                        && self.traffic.allows_side(c)
+                        && self.traffic.transport.is_none_or(|t| t == c.key.transport)
+                }
                 ColorBy::Program => self.matches_text(c) && self.traffic.allows(c),
             };
-            if c.ended.is_none() && c.key.remote.is_some() && self.in_scope(c) && allowed {
-                let entry = counts.entry(Category::of(c, self.settings.color_by)).or_insert((0, true));
+            if c.ended.is_none()
+                && c.key.remote.is_some()
+                && (self.in_scope(c) || by_side && c.scope != Scope::Reserved)
+                && allowed
+            {
+                let entry = counts.entry(Category::of(c, self.settings.colors)).or_insert((0, true));
                 entry.0 += 1;
                 entry.1 &= c.key.transport == Transport::Udp;
             }
@@ -1263,6 +1292,11 @@ impl App {
 
     fn legend_entry(&mut self, ui: &mut Ui, category: Category, count: usize, udp: bool) {
         let off = match &category {
+            Category::Side(side, transport) => {
+                self.traffic.side.is_some_and(|s| s != *side)
+                    || self.traffic.transport.is_some_and(|t| t != *transport)
+                    || (*side == Side::Local && self.traffic.side.is_none() && !self.settings.show_local)
+            }
             Category::Kind(kind) => !self.traffic.allows_kind(*kind),
             Category::Program(name) => {
                 self.program.as_ref().is_some_and(|p| p != name.as_deref().unwrap_or(model::UNKNOWN))
@@ -1282,7 +1316,18 @@ impl App {
         } else {
             painter.line_segment(line, Stroke::new(3.0, color));
         }
+        let both;
         let (name, hint) = match &category {
+            Category::Side(side, transport) => {
+                both = format!("{} {}", side.label(), transport.label());
+                let hint = match side {
+                    Side::Local => {
+                        "Inside this PC or to devices in your home network. They have no place on the map. Click to list only these, and again to show all."
+                    }
+                    Side::External => "To the internet. Click to show only these, and again to show all.",
+                };
+                (both.as_str(), hint)
+            }
             Category::Kind(kind) => (kind.label(), kind.explanation()),
             Category::Program(Some(name)) => (name.as_str(), "Click to show only this program, and again to show all."),
             Category::Program(None) => (
@@ -1295,6 +1340,11 @@ impl App {
         let clicked = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked();
         if clicked {
             match category {
+                Category::Side(side, transport) => {
+                    let wanted = (Some(side), Some(transport));
+                    let off = (self.traffic.side, self.traffic.transport) == wanted;
+                    (self.traffic.side, self.traffic.transport) = if off { (None, None) } else { wanted };
+                }
                 Category::Kind(kind) => self.traffic.toggle(kind),
                 Category::Program(name) => {
                     let name = name.unwrap_or_else(|| model::UNKNOWN.into());
@@ -1572,7 +1622,14 @@ fn paint_left(painter: &egui::Painter, at: Pos2, job: LayoutJob) {
 }
 
 /// Shows the direction: away from the side that started the connection.
-fn arrow_heads(painter: &egui::Painter, arc: &DrawnArc, width: f32, color: Color32, strength: f32) {
+fn arrow_heads(
+    painter: &egui::Painter,
+    arc: &DrawnArc,
+    size: f32,
+    tint: impl Fn(f32) -> Color32,
+    strength: f32,
+    night: bool,
+) {
     let length: f32 = arc.points.windows(2).map(|w| w[0].distance(w[1])).sum();
     let places: &[f32] = if length < 45.0 {
         &[]
@@ -1588,13 +1645,18 @@ fn arrow_heads(painter: &egui::Painter, arc: &DrawnArc, width: f32, color: Color
         }
         let (from, to) = (arc.points[index], arc.points[index + 1]);
         let ahead = (to - from).normalized() * if arc.group.only_incoming { -1.0 } else { 1.0 };
-        let head = |size: f32| {
-            let side = ahead.rot90() * size * 0.75;
-            vec![from + ahead * size, from - ahead * size * 0.7 + side, from - ahead * size * 0.7 - side]
-        };
-        let edge = Color32::from_black_alpha((225.0 * strength) as u8);
-        painter.add(Shape::convex_polygon(head(width * 2.2 + 5.0), edge, Stroke::NONE));
-        painter.add(Shape::convex_polygon(head(width * 2.2 + 1.5), color, Stroke::NONE));
+        let (side, long) = (ahead.rot90() * 4.2 * size, ahead * 6.5 * size);
+        // Slim, with a notch at the back. Two triangles, because egui only fills convex shapes.
+        let (tip, notch) = (from + long * 1.3, from - long * 0.35);
+        let color = tint(*t).lerp_to_gamma(Color32::WHITE, 0.7).gamma_multiply(strength);
+        for side in [side, -side] {
+            let wing = from - long + side;
+            if night {
+                let edge = Stroke::new(2.0, Color32::BLACK.gamma_multiply(0.7 * strength));
+                painter.line_segment([tip, wing], edge);
+            }
+            painter.add(Shape::convex_polygon(vec![tip, wing, notch], color, Stroke::NONE));
+        }
     }
 }
 
@@ -1712,6 +1774,13 @@ mod tests {
         let count = |f: &TrafficFilter| all.iter().filter(|c| f.allows(c)).count();
         let mut filter = TrafficFilter::default();
         assert_eq!((count(&filter), filter.label().as_str()), (all.len(), "All traffic"));
+
+        filter.side = Some(Side::Local);
+        let local = count(&filter);
+        assert!(local > 0 && filter.label() == "Only Local");
+        filter.side = Some(Side::External);
+        assert_eq!(local + count(&filter), all.len());
+        filter.side = None;
 
         filter.toggle(Kind::Https);
         assert!(count(&filter) > 0 && all.iter().filter(|c| filter.allows(c)).all(|c| c.kind == Kind::Https));

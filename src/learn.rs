@@ -4,6 +4,7 @@ use eframe::egui::{
     Align2, Color32, Context, FontId, RichText, ScrollArea, Sense, Shape, Stroke, Ui, Window, pos2, vec2,
 };
 
+use crate::model::Side;
 use crate::services::Kind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,7 @@ fn points(ui: &mut Ui, items: &[(&str, &str)]) {
 
 fn start(ui: &mut Ui) {
     title(ui, "From your PC to a server and back");
-    journey(ui, ["Your PC", "Router", "Provider", "Other networks", "Server"], Kind::Https);
+    journey(ui, ["Your PC", "Router", "Provider", "Other networks", "Server"]);
     points(
         ui,
         &[
@@ -93,26 +94,31 @@ fn start(ui: &mut Ui) {
     title(ui, "Try it");
     ui.label("1. Open a website and watch: a browser rarely talks to one server. Pictures, fonts, ads and statistics come from others.");
     ui.label("2. Click on an arc. The details explain who talks to whom and why.");
-    ui.label("3. Switch the colors from Protocol to Program and compare.");
+    ui.label("3. Switch the colors between Local/external, Protocol and Program and compare.");
     ui.label("4. Leave the PC alone for a minute. What still connects? Updates, sync, messengers.");
 }
 
 /// A row of stations with a line between them.
-pub fn journey<const N: usize>(ui: &mut Ui, stations: [&str; N], kind: Kind) {
+pub fn journey<const N: usize>(ui: &mut Ui, stations: [&str; N]) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     let painter = ui.painter_at(rect);
     let step = rect.width() / N as f32;
     let at = |i: usize| pos2(rect.left() + step * (i as f32 + 0.5), rect.top() + 14.0);
-    let [r, g, b] = kind.color();
-    let color = Color32::from_rgb(r, g, b);
-    painter.line_segment([at(0), at(N - 1)], Stroke::new(1.5, color.gamma_multiply(0.6)));
+    let [blue, red] = [Side::Local, Side::External].map(|s| {
+        let [r, g, b] = s.color();
+        Color32::from_rgb(r, g, b)
+    });
+    let color = |i: f32| blue.lerp_to_gamma(red, i / (N - 1) as f32);
+    for i in 0..N - 1 {
+        painter.line_segment([at(i), at(i + 1)], Stroke::new(1.5, color(i as f32 + 0.5)));
+    }
     for (i, name) in stations.iter().enumerate() {
         let end = i == 0 || i == N - 1;
         painter.circle(
             at(i),
             if end { 6.0 } else { 4.0 },
-            if end { color } else { ui.visuals().panel_fill },
-            Stroke::new(1.5, color),
+            if end { color(i as f32) } else { ui.visuals().panel_fill },
+            Stroke::new(1.5, color(i as f32)),
         );
         let font = FontId::proportional(11.5);
         let galley = painter.layout_job(crate::ui::one_line(name, font, ui.visuals().text_color(), step - 6.0));

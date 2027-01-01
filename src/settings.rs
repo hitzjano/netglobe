@@ -28,7 +28,7 @@ pub struct Settings {
     pub home: Option<Home>,
     /// The question about the location database was answered with "no".
     pub database_declined: bool,
-    pub color_by: ColorBy,
+    pub colors: ColorBy,
     pub show_local: bool,
     pub show_unknown_peers: bool,
     /// `None`: only with a graphics card.
@@ -45,7 +45,7 @@ impl Default for Settings {
         Self {
             home: None,
             database_declined: false,
-            color_by: ColorBy::Protocol,
+            colors: ColorBy::Side,
             show_local: false,
             show_unknown_peers: true,
             animate: None,

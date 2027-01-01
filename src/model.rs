@@ -152,12 +152,47 @@ impl Tracker {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ColorBy {
+    /// This PC and the home network blue, the internet red.
+    Side,
     Protocol,
     Program,
 }
 
+/// Where the other end is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Side {
+    /// This PC itself or a device in the home network.
+    Local,
+    External,
+}
+
+impl Side {
+    pub fn of(scope: Scope) -> Self {
+        match scope {
+            Scope::Loopback | Scope::Local | Scope::Multicast => Side::Local,
+            Scope::Public | Scope::Reserved => Side::External,
+        }
+    }
+
+    pub fn color(self) -> [u8; 3] {
+        match self {
+            Side::Local => [64, 150, 255],
+            Side::External => [255, 56, 68],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Side::Local => "Local",
+            Side::External => "External",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Category {
+    /// TCP and UDP stay apart, because one is a solid line and the other a dashed one.
+    Side(Side, Transport),
     Kind(Kind),
     Program(Option<String>),
 }
@@ -165,6 +200,7 @@ pub enum Category {
 impl Category {
     pub fn of(c: &Connection, by: ColorBy) -> Self {
         match by {
+            ColorBy::Side => Category::Side(Side::of(c.scope), c.key.transport),
             ColorBy::Protocol => Category::Kind(c.kind),
             ColorBy::Program => Category::Program(c.program.clone()),
         }
@@ -172,6 +208,7 @@ impl Category {
 
     pub fn color(&self, programs: &ProgramColors) -> [u8; 3] {
         match self {
+            Category::Side(side, _) => side.color(),
             Category::Kind(kind) => kind.color(),
             Category::Program(name) => programs.get(name.as_deref()),
         }
@@ -312,6 +349,11 @@ mod tests {
         let by_program = group(all.iter().enumerate(), ColorBy::Program);
         let sizes: Vec<_> = by_program.iter().map(|g| (g.key.spot.0, g.members.len(), g.lane, g.only_udp)).collect();
         assert_eq!(sizes, vec![(10, 3, 0, false), (10, 1, 1, false), (20, 1, 0, false)]);
+
+        let by_side = group(all.iter().enumerate(), ColorBy::Side);
+        let sizes: Vec<_> = by_side.iter().map(|g| (g.key.spot.0, g.members.len(), g.lane, g.only_udp)).collect();
+        assert_eq!(sizes, vec![(10, 3, 0, false), (10, 1, 1, true), (20, 1, 0, false)]);
+        assert!(by_side.iter().all(|g| matches!(g.key.category, Category::Side(Side::External, _))));
 
         let by_protocol = group(all.iter().enumerate(), ColorBy::Protocol);
         let sizes: Vec<_> = by_protocol.iter().map(|g| (g.key.spot.0, g.members.len(), g.lane, g.only_udp)).collect();
