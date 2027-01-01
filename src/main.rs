@@ -5,6 +5,7 @@ mod capture;
 mod console;
 mod demo;
 mod geo;
+mod globe;
 mod ipfilter;
 mod learn;
 mod map;

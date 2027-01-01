@@ -5,6 +5,10 @@ Usage: tools/prepare_map.py <dir with ne_*.geojson>
 Source: https://github.com/nvkelso/natural-earth-vector/tree/master/geojson
 Needs: ne_110m_admin_0_countries, ne_50m_admin_0_countries, ne_10m_populated_places_simple
 
+assets/relief.png is the brightness of NASA's Blue Marble (December, with topography and bathymetry), made with
+  convert world.topo.bathy.200412.3x5400x2700.jpg -resize 2048x1024! -grayscale Average -depth 8 relief.png
+from https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-topography-bathymetry/december/
+
 Map format, little endian:
   u16 countries; each: u8 name length, name, i16 label lon, i16 label lat, u8 min label zoom * 10,
   u16 polygons; each: u16 rings; each: u16 points; each: i16 lon, i16 lat
@@ -25,9 +29,7 @@ def quantise(lon, lat):
 
 
 def countries(name, target):
-    features = [
-        f for f in json.loads((src / name).read_text())["features"] if f["properties"]["ADMIN"] != "Antarctica"
-    ]
+    features = json.loads((src / name).read_text())["features"]
     blob = bytearray(struct.pack("<H", len(features)))
     for f in features:
         p, g = f["properties"], f["geometry"]

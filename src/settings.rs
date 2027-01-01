@@ -15,6 +15,13 @@ pub struct Home {
     pub lon: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Classic,
+    NightVision,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -26,6 +33,9 @@ pub struct Settings {
     pub show_unknown_peers: bool,
     /// `None`: only with a graphics card.
     pub animate: Option<bool>,
+    /// Turnable globe instead of the flat map.
+    pub globe: bool,
+    pub theme: Theme,
 }
 
 impl Default for Settings {
@@ -37,6 +47,8 @@ impl Default for Settings {
             show_local: false,
             show_unknown_peers: true,
             animate: None,
+            globe: false,
+            theme: Theme::default(),
         }
     }
 }

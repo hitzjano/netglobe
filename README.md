@@ -5,11 +5,14 @@ See live on a world map which program on your PC talks to which server, and lear
 ![netglobe with invented demo data](docs/screenshot.png)
 
 - Arcs from your place to the approximate location of each server. **Solid lines are TCP, dashed lines are UDP**, and every kind of traffic has its own color: HTTPS, QUIC, DNS, mail, calls, VPN and more. You can also color by program.
+- Flat map or a **globe that you can turn and zoom**, each in two looks: classic or night vision
 - A list with program, PID, address, port, place and duration, with search and filters, for example only HTTPS, only UDP, only port 22 or only one program
 - Click an arc or a list entry: a short story explains who talks to whom, what the port means, and how long light would need for the distance
 - "How traffic works": six short lessons with pictures, from packets to DNS
 - New connections flash, ended ones fade out, many connections to one place share an arc
 - IPv4 and IPv6, no administrator rights needed
+
+![The globe in the night vision look](docs/globe.png)
 
 netglobe only watches. It blocks nothing, reads no packet contents and has no telemetry.
 
@@ -68,9 +71,11 @@ Measured with version 0.1.0 in two virtual machines **without a graphics card**,
 | Open window, nothing new happens | 1.8 % | 1.5 % |
 | Minimized | below 0.1 % | 0.3 % |
 | Arc animation switched on without a graphics card | 23 to 30 % | 17 % |
+| Globe in the night vision look, nothing new happens | not measured | 2.3 % |
+| While you turn the globe, no graphics card | not measured | 82 % |
 | Memory (working set / RSS) | 80 MB | 155 to 182 MB, about half of it is the mapped database and libraries |
 
-Because of the third row, the moving lights are off by default when there is no graphics card. You can switch them on in the menu. With a graphics card they are on; that case is not measured yet. Without its rendering threads, netglobe itself needed about 3 % of one core for the animation on Debian. While the window is not in focus, the arcs stand still.
+Because of the animation row, the moving lights are off by default when there is no graphics card. You can switch them on in the menu. With a graphics card they are on; that case is not measured yet. Without its rendering threads, netglobe itself needed about 3 % of one core for the animation on Debian. While the window is not in focus, the arcs stand still.
 
 ## Build it yourself
 
@@ -80,7 +85,7 @@ With a current stable [Rust](https://rustup.rs) and a C compiler:
 cargo build --release
 ```
 
-`tools/prepare_map.py` creates the map files in `assets/` from Natural Earth data.
+`tools/prepare_map.py` creates the map files in `assets/` from Natural Earth data. Its first lines also say how `assets/relief.png` was made.
 
 ## Ideas for later
 
@@ -91,6 +96,7 @@ cargo build --release
 
 - [IP Geolocation by DB-IP](https://db-ip.com), City Lite and ASN Lite, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), downloaded by the app and not part of this repository
 - Map and cities: [Natural Earth](https://www.naturalearthdata.com), public domain
+- Ground in the night vision look: [NASA Blue Marble](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/), NASA Earth Observatory
 - `tests/fixtures/City-Test.mmdb`: [MaxMind DB test data](https://github.com/maxmind/MaxMind-DB), Apache 2.0 or MIT
 
 [MIT license](LICENSE)

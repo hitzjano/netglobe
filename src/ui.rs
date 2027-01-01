@@ -18,15 +18,14 @@ use crate::ipfilter::Scope;
 use crate::learn::{self, Page};
 use crate::map::{self, City, Map};
 use crate::model::{self, Category, ColorBy, Connection, Group, GroupKey, ProgramColors};
-use crate::projection::{self, View};
+use crate::projection::{self, Camera, Globe, View};
 use crate::services::{self, Kind};
-use crate::settings::{Home, Settings};
+use crate::settings::{Home, Settings, Theme};
 use crate::worker::{self, Download, Shared, lock};
 
 /// Frames per second of the arc animation. More would look only slightly smoother but cost more CPU.
 const FRAME: Duration = Duration::from_millis(50);
 /// From this zoom on all ends of arcs have a name.
-const END_NAMES_ZOOM: f32 = 6.0;
 const ROW: f32 = 46.0;
 const DB_IP: &str = "https://db-ip.com";
 
@@ -123,6 +122,9 @@ pub struct App {
     map: Map,
     cities: Vec<City>,
     view: View,
+    globe: Globe,
+    /// The globe turns towards this place.
+    turn_to: Option<(f64, f64)>,
     connections: Arc<Vec<Connection>>,
     program_colors: ProgramColors,
     error: Option<String>,
@@ -145,10 +147,10 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
-        style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let shared = worker::start(demo, move || ctx.request_repaint());
         let settings = if demo { Settings::default() } else { Settings::load() };
+        style(&cc.egui_ctx, settings.theme);
         let home = if demo { Some(crate::demo::home()) } else { settings.home.clone() };
         let no_database = || crate::settings::data_dir().and_then(|d| GeoDb::open(&d)).is_none();
         Self {
@@ -157,6 +159,8 @@ impl App {
             shared,
             picker: home.is_none().then(Picker::new),
             ask_database: !demo && !settings.database_declined && no_database(),
+            globe: globe_over(home.as_ref()),
+            turn_to: None,
             home,
             settings,
             map: Map::new(),
@@ -292,7 +296,7 @@ impl eframe::App for App {
         Panel::top("top").show(ui, |ui| self.top_bar(ui));
         Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         Panel::right("list").default_size(410.0).size_range(330.0..=640.0).show(ui, |ui| self.side(ui, now));
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(map::OCEAN)).show(ui, |ui| self.map(ui, now));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(self.back())).show(ui, |ui| self.map(ui, now));
         self.dialogs(&ui.ctx().clone());
     }
 }
@@ -303,7 +307,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("netglobe").size(17.0).strong().color(ACCENT));
+            ui.label(RichText::new("netglobe").size(17.0).strong().color(ui.visuals().hyperlink_color));
             if self.demo {
                 ui.label(RichText::new("DEMO, invented data").small().color(Color32::BLACK).background_color(AMBER));
             }
@@ -617,6 +621,7 @@ impl App {
             self.selected = if selected && matches!(self.selected, Some(Selection::Connection(_))) {
                 None
             } else {
+                self.bring_to_front(index);
                 Some(Selection::Connection(id))
             };
         }
@@ -795,6 +800,28 @@ fn matches_search(c: &Connection, search: &str) -> bool {
 struct DrawnArc {
     group: Group,
     points: Vec<Pos2>,
+    /// Which points are not behind the globe.
+    seen: Vec<bool>,
+    /// The destination, unless it is behind the globe.
+    end: Option<Pos2>,
+}
+
+impl DrawnArc {
+    /// The parts of the line in front of the globe.
+    fn parts(&self) -> impl Iterator<Item = &[Pos2]> {
+        let mut start = 0;
+        self.seen.chunk_by(|a, b| a == b).filter_map(move |run| {
+            let part = &self.points[start..start + run.len()];
+            start += run.len();
+            (run[0] && part.len() > 1).then_some(part)
+        })
+    }
+
+    fn distance(&self, p: Pos2) -> f32 {
+        // The end point is a better target than the line, because all lines meet at home.
+        let end = self.end.map_or(f32::INFINITY, |e| e.distance(p) - 4.0);
+        self.parts().map(|part| projection::distance_to(part, p)).fold(end, f32::min)
+    }
 }
 
 impl App {
@@ -803,18 +830,22 @@ impl App {
         let response = ui.interact(rect, Id::unique("map"), Sense::click_and_drag());
         self.navigate(ui, rect, &response);
         let painter = ui.painter_at(rect);
-        painter.add(self.map.shape(ui.ctx(), self.view, rect));
+        let camera = self.camera();
+        painter.add(self.map.shape(ui.ctx(), camera, self.settings.theme, rect));
 
         let connections = self.connections.clone();
         let shown = connections.iter().enumerate().filter(|(_, c)| self.visible(c));
         let groups = model::group(shown, self.settings.color_by);
-        let home = self.home.as_ref().map(|h| self.view.to_screen(rect, projection::project(h.lon, h.lat)));
+        let home = self.home.as_ref().map(|h| (h.lon, h.lat));
         let arcs: Vec<DrawnArc> = groups
             .into_iter()
             .map(|group| {
-                let end = self.view.to_screen(rect, projection::project(group.place.lon, group.place.lat));
-                let points = home.map_or_else(|| vec![end, end], |h| projection::arc(h, end, group.lane));
-                DrawnArc { group, points }
+                let to = (group.place.lon, group.place.lat);
+                let (end, facing) = camera.place(rect, to.0, to.1);
+                let end = (end, facing > 0.0);
+                let points = home.map_or_else(|| vec![end, end], |h| camera.arc(rect, h, to, group.lane));
+                let (points, seen) = points.into_iter().unzip();
+                DrawnArc { group, points, seen, end: end.1.then_some(end.0) }
             })
             .collect();
 
@@ -822,11 +853,8 @@ impl App {
 
         let pointer = response.hover_pos();
         let hovered = pointer.and_then(|p| {
-            // The end point is a better target than the line, because all lines meet at home.
-            let distance = |a: &DrawnArc| {
-                (a.points[a.points.len() - 1].distance(p) - 4.0).min(projection::distance_to(&a.points, p))
-            };
-            let nearest = arcs.iter().enumerate().map(|(i, a)| (i, distance(a))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+            let nearest =
+                arcs.iter().enumerate().map(|(i, a)| (i, a.distance(p))).min_by(|a, b| a.1.total_cmp(&b.1))?;
             (nearest.1 < 7.0).then_some(nearest.0)
         });
         if response.clicked() {
@@ -846,7 +874,9 @@ impl App {
             changing |= self.draw_arc(&painter, arc, &connections, now, time, Some(i) == hovered);
         }
         self.draw_ends(&painter, rect, &arcs, hovered);
-        if let Some(h) = home {
+        if let Some((h, facing)) = home.map(|h| camera.place(rect, h.0, h.1))
+            && facing > 0.0
+        {
             painter.circle(h, 4.0, Color32::WHITE, Stroke::new(3.0, Color32::from_white_alpha(60)));
         }
         if let Some(arc) = hovered.map(|i| &arcs[i]) {
@@ -854,62 +884,136 @@ impl App {
         }
         self.legend(ui, rect);
         self.zoom_buttons(ui, rect);
+        self.look_buttons(ui, rect);
         if focused && ((moving && !arcs.is_empty()) || (changing && self.paused_at.is_none())) {
             ui.ctx().request_repaint_after(FRAME);
+        }
+    }
+
+    fn camera(&self) -> Camera {
+        if self.settings.globe { Camera::Globe(self.globe) } else { Camera::Flat(self.view) }
+    }
+
+    fn night(&self) -> bool {
+        self.settings.theme == Theme::NightVision
+    }
+
+    /// The color behind everything on the map.
+    fn back(&self) -> Color32 {
+        if self.night() { Color32::from_rgb(2, 12, 5) } else { map::OCEAN }
+    }
+
+    fn zoom(&mut self, rect: Rect, at: Pos2, factor: f32) {
+        if self.settings.globe { self.globe.zoom_at(rect, at, factor) } else { self.view.zoom_at(rect, at, factor) }
+    }
+
+    /// Turns the globe so that the destination of a connection comes to the front.
+    fn bring_to_front(&mut self, index: usize) {
+        if let Some(place) = self.connections[index].geo.place.as_ref() {
+            let (_, facing) = self.camera().place(Rect::ZERO, place.lon, place.lat);
+            if facing < 0.35 {
+                self.turn_to = Some((place.lon, place.lat));
+            }
         }
     }
 
     fn navigate(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
         self.view.clamp(rect);
         if response.dragged() {
-            self.view.pan(rect, response.drag_delta());
+            self.turn_to = None;
+            if self.settings.globe {
+                self.globe.drag(rect, response.drag_delta());
+            } else {
+                self.view.pan(rect, response.drag_delta());
+            }
+        }
+        if let Some(target) = self.turn_to {
+            let part = if self.animate() { 1.0 - (-8.0 * ui.input(|i| i.stable_dt.min(0.1))).exp() } else { 1.0 };
+            if self.globe.approach(target, part.into()) {
+                self.turn_to = None;
+            }
+            ui.ctx().request_repaint();
         }
         if let Some(pointer) = response.hover_pos() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             // Ctrl + wheel arrives as pinch.
             let factor = (scroll * 0.005).exp() * pinch;
             if factor != 1.0 {
-                self.view.zoom_at(rect, pointer, factor);
+                self.zoom(rect, pointer, factor);
             }
         }
         if response.double_clicked()
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            self.view.zoom_at(rect, pointer, 2.0);
+            self.zoom(rect, pointer, 2.0);
+        }
+    }
+
+    /// Map or globe, and the look of it.
+    fn look_buttons(&mut self, ui: &mut Ui, rect: Rect) {
+        let before = self.settings.clone();
+        let area = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(300.0, 32.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            let fill = ui.visuals().panel_fill.gamma_multiply(0.9);
+            egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(4.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.settings.globe, false, "Map");
+                    ui.selectable_value(&mut self.settings.globe, true, "Globe").on_hover_text("Drag to turn it");
+                    ui.separator();
+                    ui.selectable_value(&mut self.settings.theme, Theme::Classic, "Classic");
+                    ui.selectable_value(&mut self.settings.theme, Theme::NightVision, "Night vision");
+                });
+            });
+        });
+        if before != self.settings {
+            style(ui.ctx(), self.settings.theme);
+            self.save();
         }
     }
 
     fn map_labels(&self, painter: &egui::Painter, rect: Rect, arcs: &[DrawnArc]) {
-        let level = map::level(self.view, rect);
+        let (camera, night) = (self.camera(), self.night());
+        let level = camera.level(rect);
         // Keep the ends of the arcs and their names readable.
-        let name = if self.view.zoom > END_NAMES_ZOOM { vec2(150.0, 34.0) } else { vec2(16.0, 16.0) };
-        let ends = arcs.iter().map(|a| a.points[a.points.len() - 1]);
+        let name = if camera.is_close() { vec2(150.0, 34.0) } else { vec2(16.0, 16.0) };
+        let ends = arcs.iter().filter_map(|a| a.end);
         let mut taken: Vec<Rect> =
             ends.map(|e| Rect::from_center_size(e + vec2(0.0, name.y / 2.0 - 8.0), name)).collect();
-        let mut place = |at: Pos2, text: &str, size: f32, color: Color32, dot: bool| {
-            if !rect.contains(at) {
+        // Names of places near the edge of the globe would be squeezed together.
+        let mut place = |(at, facing): (Pos2, f32), text: &str, size: f32, color: Color32, dot: bool| {
+            if !rect.contains(at) || facing < 0.3 {
                 return;
             }
-            let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
+            let galley = painter.layout_no_wrap(
+                text.to_owned(),
+                if night { mono(size - 1.0) } else { FontId::proportional(size) },
+                color,
+            );
             let corner = if dot { at + vec2(5.0, -galley.size().y / 2.0) } else { at - galley.size() / 2.0 };
             let area = Rect::from_min_size(corner, galley.size()).expand(3.0);
             if taken.iter().any(|t| t.intersects(area)) {
                 return;
             }
             taken.push(area);
+            if night {
+                painter.rect_filled(area, 2.0, Color32::from_black_alpha(90));
+            }
             if dot {
                 painter.circle_filled(at, 1.5, color);
             }
             painter.galley(corner, galley, color);
         };
         for c in self.map.countries.iter().filter(|c| c.min_level <= level) {
-            place(self.view.to_screen(rect, c.position), &c.name, 11.5, Color32::from_rgb(98, 122, 150), false);
+            if self.settings.globe || c.lat > -60.0 {
+                let color = if night { Color32::from_rgb(200, 240, 205) } else { Color32::from_rgb(98, 122, 150) };
+                place(camera.place(rect, c.lon, c.lat), &c.name, 11.5, color, false);
+            }
         }
         if level >= 3.6 {
             let rank = ((level - 3.0) * 1.6) as u8;
             for c in self.cities.iter().filter(|c| c.rank <= rank) {
-                let at = self.view.to_screen(rect, projection::project(c.lon, c.lat));
-                place(at, c.name, 11.0, Color32::from_rgb(128, 143, 163), true);
+                let color = if night { Color32::from_rgb(225, 250, 228) } else { Color32::from_rgb(128, 143, 163) };
+                place(camera.place(rect, c.lon, c.lat), c.name, 11.0, color, true);
             }
         }
     }
@@ -934,21 +1038,31 @@ impl App {
         let width = 1.3 + (arc.group.members.len() as f32).ln() * 0.45 + if highlighted { 1.2 } else { 0.0 };
 
         let halo = strength * (0.10 + 0.45 * glow + if highlighted { 0.18 } else { 0.0 });
-        painter.line(arc.points.clone(), Stroke::new(width + 5.0 + 4.0 * glow, color.gamma_multiply(halo)));
-        let line =
-            Stroke::new(width, color.gamma_multiply(strength * (0.62 + 0.38 * glow.max(f32::from(highlighted)))));
-        if arc.group.only_udp {
-            // UDP: separate packets that hurry along.
-            let offset = if arc.group.only_incoming { time * 22.0 } else { -time * 22.0 };
-            painter.extend(Shape::dashed_line_with_offset(
-                &arc.points,
-                line,
-                &[7.0],
-                &[6.0],
-                offset.rem_euclid(13.0) as f32 - 13.0,
-            ));
-        } else {
-            painter.line(arc.points.clone(), line);
+        for part in arc.parts() {
+            if self.night() {
+                // A dark edge, otherwise the colors drown in the green.
+                let edge = Color32::from_black_alpha((190.0 * strength) as u8);
+                painter.line(part.to_vec(), Stroke::new(width + 3.0, edge));
+            }
+            painter.line(part.to_vec(), Stroke::new(width + 5.0 + 4.0 * glow, color.gamma_multiply(halo)));
+        }
+        let base = if self.night() { 0.9 } else { 0.62 };
+        let bright = base + (1.0 - base) * glow.max(f32::from(highlighted));
+        let line = Stroke::new(width, color.gamma_multiply(strength * bright));
+        for part in arc.parts() {
+            if arc.group.only_udp {
+                // UDP: separate packets that hurry along.
+                let offset = if arc.group.only_incoming { time * 22.0 } else { -time * 22.0 };
+                painter.extend(Shape::dashed_line_with_offset(
+                    part,
+                    line,
+                    &[7.0],
+                    &[6.0],
+                    offset.rem_euclid(13.0) as f32 - 13.0,
+                ));
+            } else {
+                painter.line(part.to_vec(), line);
+            }
         }
         if self.animate() {
             // Different start times, so that the lights do not move in step.
@@ -959,13 +1073,17 @@ impl App {
                 if arc.group.only_incoming {
                     t = 1.0 - t;
                 }
+                if !arc.seen[(t * (arc.seen.len() - 1) as f32) as usize] {
+                    continue;
+                }
                 let at = point_at(&arc.points, t);
                 painter.circle_filled(at, width * 2.6, color.gamma_multiply(0.25 * strength));
                 painter.circle_filled(at, width * 1.1, Color32::WHITE.gamma_multiply(0.9 * strength));
             }
         }
-        if glow > 0.0 {
-            let end = arc.points[arc.points.len() - 1];
+        if glow > 0.0
+            && let Some(end) = arc.end
+        {
             painter.circle_stroke(end, 5.0 + 22.0 * (1.0 - glow), Stroke::new(2.0, color.gamma_multiply(glow)));
         }
         glow > 0.0 || opacity < 1.0
@@ -974,22 +1092,38 @@ impl App {
     /// One dot per place, with the number of connections.
     fn draw_ends(&self, painter: &egui::Painter, rect: Rect, arcs: &[DrawnArc], hovered: Option<usize>) {
         for same_place in arcs.chunk_by(|a, b| a.group.key.spot == b.group.key.spot) {
-            let end = same_place[0].points[same_place[0].points.len() - 1];
-            if !rect.contains(end) {
-                continue;
-            }
+            let Some(end) = same_place[0].end.filter(|e| rect.contains(*e)) else { continue };
             let count: usize = same_place.iter().map(|a| a.group.members.len()).sum();
             let color = rgb(same_place[0].group.key.category.color(&self.program_colors));
             let radius = 3.0 + (count as f32).ln() * 1.3;
-            painter.circle(end, radius, color, Stroke::new(1.5, map::OCEAN));
+            painter.circle(end, radius, color, Stroke::new(1.5, self.back()));
+            if self.night() {
+                brackets(painter, end, radius + 6.0);
+            }
             if count > 1 {
                 let at = end + vec2(radius + 3.0, -radius - 1.0);
-                shadowed(painter, at, Align2::LEFT_CENTER, &count.to_string(), 11.5, Color32::from_gray(225));
+                shadowed(
+                    painter,
+                    self.night(),
+                    at,
+                    Align2::LEFT_CENTER,
+                    &count.to_string(),
+                    11.5,
+                    Color32::from_gray(225),
+                );
             }
             let is_hovered = hovered.is_some_and(|h| arcs[h].group.key.spot == same_place[0].group.key.spot);
-            if is_hovered || self.view.zoom > END_NAMES_ZOOM {
+            if is_hovered || self.camera().is_close() {
                 let name = same_place[0].group.place.name();
-                shadowed(painter, end + vec2(0.0, radius + 9.0), Align2::CENTER_CENTER, &name, 12.0, Color32::WHITE);
+                shadowed(
+                    painter,
+                    self.night(),
+                    end + vec2(0.0, radius + 9.0),
+                    Align2::CENTER_CENTER,
+                    &name,
+                    12.0,
+                    Color32::WHITE,
+                );
             }
         }
     }
@@ -1031,14 +1165,18 @@ impl App {
         let height = entries.len().min(12) as f32 * 20.0 + 60.0;
         let area = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - height - 10.0), vec2(190.0, height));
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-            egui::Frame::new().fill(PANEL.gamma_multiply(0.9)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new("solid = TCP, dashed = UDP").small().weak());
-                ui.label(RichText::new("click a line to filter").small().weak());
-                for (category, (count, udp)) in entries.into_iter().take(12) {
-                    self.legend_entry(ui, category, count, udp);
-                }
-            });
+            egui::Frame::new()
+                .fill(ui.visuals().panel_fill.gamma_multiply(0.9))
+                .corner_radius(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new("solid = TCP, dashed = UDP").small().weak());
+                    ui.label(RichText::new("click a line to filter").small().weak());
+                    for (category, (count, udp)) in entries.into_iter().take(12) {
+                        self.legend_entry(ui, category, count, udp);
+                    }
+                });
         });
     }
 
@@ -1092,7 +1230,8 @@ impl App {
             if ui
                 .put(
                     at,
-                    egui::Button::new(RichText::new(label).size(if factor == 0.0 { 12.0 } else { 16.0 })).fill(PANEL),
+                    egui::Button::new(RichText::new(label).size(if factor == 0.0 { 12.0 } else { 16.0 }))
+                        .fill(ui.visuals().panel_fill),
                 )
                 .clicked()
             {
@@ -1100,8 +1239,9 @@ impl App {
             }
         }
         match zoom {
+            Some(0.0) if self.settings.globe => self.globe = globe_over(self.home.as_ref()),
             Some(0.0) => self.view = View::default(),
-            Some(factor) => self.view.zoom_at(rect, rect.center(), factor),
+            Some(factor) => self.zoom(rect, rect.center(), factor),
             None => {}
         }
     }
@@ -1160,6 +1300,7 @@ impl App {
         });
         if chosen.is_some() {
             self.home = chosen.clone();
+            self.globe = globe_over(self.home.as_ref());
             self.settings.home = chosen;
             self.picker = None;
             self.save();
@@ -1282,19 +1423,26 @@ fn plain(text: &str) -> String {
 
 // Helpers --------------------------------------------------------------------------------------------------------------
 
-const ACCENT: Color32 = Color32::from_rgb(110, 190, 255);
 const AMBER: Color32 = Color32::from_rgb(240, 190, 90);
-const PANEL: Color32 = Color32::from_rgb(16, 23, 34);
 
-fn style(ctx: &Context) {
+fn globe_over(home: Option<&Home>) -> Globe {
+    home.map_or(Globe::over(10.0, 30.0), |h| Globe::over(h.lon, h.lat))
+}
+
+fn style(ctx: &Context, theme: Theme) {
+    let [panel, window, field, selection, accent, text] = match theme {
+        Theme::Classic => [[16, 23, 34], [20, 28, 41], [9, 14, 22], [34, 80, 122], [110, 190, 255], [212, 212, 212]],
+        Theme::NightVision => [[5, 14, 9], [8, 22, 14], [2, 8, 4], [18, 88, 44], [120, 235, 130], [196, 226, 202]],
+    }
+    .map(rgb);
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|s| {
-        s.visuals.panel_fill = PANEL;
-        s.visuals.window_fill = Color32::from_rgb(20, 28, 41);
-        s.visuals.extreme_bg_color = Color32::from_rgb(9, 14, 22);
-        s.visuals.selection.bg_fill = Color32::from_rgb(34, 80, 122);
-        s.visuals.hyperlink_color = ACCENT;
-        s.visuals.override_text_color = Some(Color32::from_gray(212));
+        s.visuals.panel_fill = panel;
+        s.visuals.window_fill = window;
+        s.visuals.extreme_bg_color = field;
+        s.visuals.selection.bg_fill = selection;
+        s.visuals.hyperlink_color = accent;
+        s.visuals.override_text_color = Some(text);
         s.spacing.item_spacing = vec2(8.0, 4.0);
     });
 }
@@ -1342,7 +1490,28 @@ fn paint_left(painter: &egui::Painter, at: Pos2, job: LayoutJob) {
     painter.galley(at - vec2(0.0, galley.size().y / 2.0), galley, Color32::WHITE);
 }
 
-fn shadowed(painter: &egui::Painter, at: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
+fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+/// Corners around a target.
+fn brackets(painter: &egui::Painter, at: Pos2, half: f32) {
+    let stroke = Stroke::new(1.0, Color32::from_rgb(200, 236, 250));
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = at + vec2(x, y) * half;
+        painter.line_segment([corner, corner - vec2(x * half * 0.5, 0.0)], stroke);
+        painter.line_segment([corner, corner - vec2(0.0, y * half * 0.5)], stroke);
+    }
+}
+
+fn shadowed(painter: &egui::Painter, night: bool, at: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
+    if night {
+        let galley = painter.layout_no_wrap(text.to_owned(), mono(size - 1.0), color);
+        let area = align.anchor_size(at, galley.size());
+        painter.rect_filled(area.expand2(vec2(3.0, 1.0)), 2.0, Color32::from_black_alpha(170));
+        painter.galley(area.min, galley, color);
+        return;
+    }
     for offset in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0)] {
         painter.text(at + offset, align, text, FontId::proportional(size), map::OCEAN);
     }
