@@ -29,7 +29,8 @@ pub struct Settings {
     /// The question about the location database was answered with "no".
     pub database_declined: bool,
     pub colors: ColorBy,
-    pub show_local: bool,
+    /// Connections inside this PC and the home network.
+    pub list_local: bool,
     pub show_unknown_peers: bool,
     /// `None`: only with a graphics card.
     pub animate: Option<bool>,
@@ -46,7 +47,7 @@ impl Default for Settings {
             home: None,
             database_declined: false,
             colors: ColorBy::Side,
-            show_local: false,
+            list_local: true,
             show_unknown_peers: true,
             animate: None,
             ping: None,
@@ -98,7 +99,7 @@ mod tests {
 
     #[test]
     fn unknown_and_missing_fields_are_fine() {
-        let s: Settings = serde_json::from_str(r#"{"show_local": true, "from_the_future": 1}"#).unwrap();
-        assert_eq!(s, Settings { show_local: true, ..Settings::default() });
+        let s: Settings = serde_json::from_str(r#"{"list_local": false, "from_the_future": 1}"#).unwrap();
+        assert_eq!(s, Settings { list_local: false, ..Settings::default() });
     }
 }

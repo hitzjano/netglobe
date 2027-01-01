@@ -104,21 +104,16 @@ pub fn journey<const N: usize>(ui: &mut Ui, stations: [&str; N]) {
     let painter = ui.painter_at(rect);
     let step = rect.width() / N as f32;
     let at = |i: usize| pos2(rect.left() + step * (i as f32 + 0.5), rect.top() + 14.0);
-    let [blue, red] = [Side::Local, Side::External].map(|s| {
-        let [r, g, b] = s.color();
-        Color32::from_rgb(r, g, b)
-    });
-    let color = |i: f32| blue.lerp_to_gamma(red, i / (N - 1) as f32);
-    for i in 0..N - 1 {
-        painter.line_segment([at(i), at(i + 1)], Stroke::new(1.5, color(i as f32 + 0.5)));
-    }
+    let [r, g, b] = Side::External.color();
+    let red = Color32::from_rgb(r, g, b);
+    painter.line_segment([at(0), at(N - 1)], Stroke::new(1.5, red.gamma_multiply(0.6)));
     for (i, name) in stations.iter().enumerate() {
         let end = i == 0 || i == N - 1;
         painter.circle(
             at(i),
             if end { 6.0 } else { 4.0 },
-            if end { color(i as f32) } else { ui.visuals().panel_fill },
-            Stroke::new(1.5, color(i as f32)),
+            if end { red } else { ui.visuals().panel_fill },
+            Stroke::new(1.5, red),
         );
         let font = FontId::proportional(11.5);
         let galley = painter.layout_job(crate::ui::one_line(name, font, ui.visuals().text_color(), step - 6.0));

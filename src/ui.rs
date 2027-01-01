@@ -224,7 +224,7 @@ impl App {
         match c.scope {
             Scope::Public => true,
             Scope::Local | Scope::Multicast | Scope::Loopback => {
-                self.settings.show_local || self.traffic.side == Some(Side::Local)
+                self.settings.list_local || self.traffic.side == Some(Side::Local)
             }
             Scope::Reserved => false,
         }
@@ -448,7 +448,7 @@ impl App {
 
     fn menu(&mut self, ui: &mut Ui) {
         let before = self.settings.clone();
-        ui.checkbox(&mut self.settings.show_local, "Show local connections in the list");
+        ui.checkbox(&mut self.settings.list_local, "Show local connections in the list");
         ui.checkbox(&mut self.settings.show_unknown_peers, "Show UDP with hidden destination");
         let mut animate = self.animate();
         let checkbox = ui.checkbox(&mut animate, "Animate arcs");
@@ -592,13 +592,13 @@ impl App {
                 && self.matches(c)
                 && self.traffic.allows(c)
         };
-        let shown = self.settings.show_local || self.traffic.side.is_some();
+        let shown = self.settings.list_local || self.traffic.side.is_some();
         let hidden = if shown { 0 } else { self.connections.iter().filter(local).count() };
         if filtered && hidden > 0 {
             ui.horizontal(|ui| {
                 ui.colored_label(AMBER, format!("{hidden} more local"));
                 if ui.small_button("Show").clicked() {
-                    self.settings.show_local = true;
+                    self.settings.list_local = true;
                     self.save();
                 }
             });
@@ -907,20 +907,20 @@ struct DrawnArc {
 
 impl DrawnArc {
     /// The parts of the line in front of the globe.
-    fn parts(&self) -> impl Iterator<Item = (usize, &[Pos2])> {
+    fn parts(&self) -> impl Iterator<Item = &[Pos2]> {
         let mut start = 0;
         self.seen.chunk_by(|a, b| a == b).filter_map(move |run| {
             let from = start;
             start += run.len();
             let part = &self.points[from..start];
-            (run[0] && part.len() > 1).then_some((from, part))
+            (run[0] && part.len() > 1).then_some(part)
         })
     }
 
     fn distance(&self, p: Pos2) -> f32 {
         // The end point is a better target than the line, because all lines meet at home.
         let end = self.end.map_or(f32::INFINITY, |e| e.distance(p) - 4.0);
-        self.parts().map(|(_, part)| projection::distance_to(part, p)).fold(end, f32::min)
+        self.parts().map(|part| projection::distance_to(part, p)).fold(end, f32::min)
     }
 }
 
@@ -1145,21 +1145,11 @@ impl App {
             };
         let night = self.night();
         let color = rgb(arc.group.key.category.color(&self.program_colors));
-        // Blue at this PC, and on the way it becomes red.
-        let start = if self.settings.colors == ColorBy::Side { rgb(Side::Local.color()) } else { color };
-        let last = (arc.points.len() - 1) as f32;
-        // Over violet, because the plain mixture of blue and red is a dull gray.
-        let middle = if start == color { color } else { Color32::from_rgb(205, 50, 245) };
-        let tint = |t: f32| {
-            let t = ((t - 0.15) / 0.6).clamp(0.0, 1.0);
-            if t < 0.5 { start.lerp_to_gamma(middle, t * 2.0) } else { middle.lerp_to_gamma(color, t * 2.0 - 1.0) }
-        };
         let size = 1.0 + (arc.group.members.len() as f32).ln() * 0.12 + if highlighted { 0.5 } else { 0.0 };
         let look = laser::Look { size, opacity: strength, glow: 1.0 + glow, on_bright: night };
         let mut mesh = egui::Mesh::default();
-        for (from, part) in arc.parts() {
-            let line: Vec<laser::Point> =
-                part.iter().enumerate().map(|(i, p)| (*p, tint((from + i) as f32 / last))).collect();
+        for part in arc.parts() {
+            let line: Vec<laser::Point> = part.iter().map(|p| (*p, color)).collect();
             if arc.group.only_udp {
                 // UDP: separate packets that hurry along.
                 let shift = if arc.group.only_incoming { -time * 22.0 } else { time * 22.0 };
@@ -1171,7 +1161,7 @@ impl App {
             }
         }
         painter.add(Shape::mesh(mesh));
-        arrow_heads(painter, arc, size, tint, strength, night);
+        arrow_heads(painter, arc, size, color, strength);
         if self.animate() {
             // Different start times, so that the lights do not move in step.
             let shift = f64::from((arc.group.key.spot.0 * 37 + arc.group.key.spot.1 * 17).rem_euclid(100)) / 100.0;
@@ -1185,7 +1175,7 @@ impl App {
                     continue;
                 }
                 let at = point_at(&arc.points, t);
-                painter.circle_filled(at, 4.5 * size, tint(t).gamma_multiply(0.35 * strength));
+                painter.circle_filled(at, 4.5 * size, color.gamma_multiply(0.35 * strength));
                 painter.circle_filled(at, 1.9 * size, Color32::WHITE.gamma_multiply(0.9 * strength));
             }
         }
@@ -1318,7 +1308,7 @@ impl App {
             Category::Side(side, transport) => {
                 self.traffic.side.is_some_and(|s| s != *side)
                     || self.traffic.transport.is_some_and(|t| t != *transport)
-                    || (*side == Side::Local && self.traffic.side.is_none() && !self.settings.show_local)
+                    || (*side == Side::Local && self.traffic.side.is_none() && !self.settings.list_local)
             }
             Category::Kind(kind) => !self.traffic.allows_kind(*kind),
             Category::Program(name) => {
@@ -1345,7 +1335,7 @@ impl App {
                 both = format!("{} {}", side.label(), transport.label());
                 let hint = match side {
                     Side::Local => {
-                        "Inside this PC or to devices in your home network. They have no place on the map. Click to list only these, and again to show all."
+                        "Inside this PC or to devices in your home network. They are in the list, but have no place on the map. Click to show only these, and again to show all."
                     }
                     Side::External => "To the internet. Click to show only these, and again to show all.",
                 };
@@ -1646,14 +1636,7 @@ fn paint_left(painter: &egui::Painter, at: Pos2, job: LayoutJob) {
 }
 
 /// Shows the direction: away from the side that started the connection.
-fn arrow_heads(
-    painter: &egui::Painter,
-    arc: &DrawnArc,
-    size: f32,
-    tint: impl Fn(f32) -> Color32,
-    strength: f32,
-    night: bool,
-) {
+fn arrow_heads(painter: &egui::Painter, arc: &DrawnArc, size: f32, color: Color32, strength: f32) {
     let length: f32 = arc.points.windows(2).map(|w| w[0].distance(w[1])).sum();
     let places: &[f32] = if length < 45.0 {
         &[]
@@ -1669,18 +1652,14 @@ fn arrow_heads(
         }
         let (from, to) = (arc.points[index], arc.points[index + 1]);
         let ahead = (to - from).normalized() * if arc.group.only_incoming { -1.0 } else { 1.0 };
-        let (side, long) = (ahead.rot90() * 4.2 * size, ahead * 6.5 * size);
-        // Slim, with a notch at the back. Two triangles, because egui only fills convex shapes.
-        let (tip, notch) = (from + long * 1.3, from - long * 0.35);
-        let color = tint(*t).lerp_to_gamma(Color32::WHITE, 0.7).gamma_multiply(strength);
-        for side in [side, -side] {
-            let wing = from - long + side;
-            if night {
-                let edge = Stroke::new(2.0, Color32::BLACK.gamma_multiply(0.7 * strength));
-                painter.line_segment([tip, wing], edge);
-            }
-            painter.add(Shape::convex_polygon(vec![tip, wing, notch], color, Stroke::NONE));
-        }
+        let head = |size: f32| {
+            let side = ahead.rot90() * size * 0.62;
+            vec![from + ahead * size, from - ahead * size * 0.7 + side, from - ahead * size * 0.7 - side]
+        };
+        let edge = Color32::BLACK.gamma_multiply(0.85 * strength);
+        painter.add(Shape::convex_polygon(head(9.5 * size), edge, Stroke::NONE));
+        let fill = color.lerp_to_gamma(Color32::WHITE, 0.12).gamma_multiply(strength);
+        painter.add(Shape::convex_polygon(head(6.8 * size), fill, Stroke::NONE));
     }
 }
 

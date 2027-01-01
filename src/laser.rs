@@ -33,9 +33,10 @@ pub fn beam(points: &[Point], look: &Look, mesh: &mut Mesh) {
         let color = color.gamma_multiply((strength * look.opacity).min(1.0));
         if look.on_bright { color } else { color.additive() }
     };
-    strip(points, GLOW, look.size, |c| light(c, look.glow), mesh);
-    strip(points, EDGE, look.size, |c| light(c, 1.0), mesh);
-    let core = |c: Color32| c.lerp_to_gamma(Color32::WHITE, 0.35).gamma_multiply(look.opacity);
+    strip(points, GLOW, look.size, |c| light(c, 0.8 * look.glow), mesh);
+    // Not added, otherwise a red beam would turn pink.
+    strip(points, EDGE, look.size, |c| c.gamma_multiply(look.opacity), mesh);
+    let core = |c: Color32| c.lerp_to_gamma(Color32::WHITE, 0.15).gamma_multiply(look.opacity);
     strip(points, CORE, look.size, core, mesh);
 }
 
