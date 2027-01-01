@@ -4,8 +4,9 @@ param([Parameter(Mandatory)][string]$Exe, [string]$Python = 'python')
 $ErrorActionPreference = 'Stop'
 $release = Join-Path ([IO.Path]::GetTempPath()) "netglobe-release-$PID"
 New-Item $release -ItemType Directory | Out-Null
-$name = 'netglobe-windows-x86_64.exe'
-Copy-Item $Exe "$release\$name"
+$name = 'netglobe-windows-x86_64.zip'
+Copy-Item $Exe "$release\netglobe.exe"
+Compress-Archive "$release\netglobe.exe" "$release\$name"
 $good = "$((Get-FileHash "$release\$name").Hash.ToLower())  $name"
 $installer = [scriptblock]::Create((Get-Content "$PSScriptRoot\..\install.ps1" -Raw))
 $url = 'http://127.0.0.1:8123'

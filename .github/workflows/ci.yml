@@ -66,8 +66,8 @@ jobs:
       - name: Package
         run: |
           New-Item dist -ItemType Directory | Out-Null
-          $name = 'netglobe-windows-x86_64.exe'
-          Copy-Item target/release/netglobe.exe "dist/$name"
+          $name = 'netglobe-windows-x86_64.zip'
+          Compress-Archive target/release/netglobe.exe, LICENSE "dist/$name"
           "$((Get-FileHash "dist/$name").Hash.ToLower())  $name" | Set-Content "dist/$name.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v7
         with: { name: dist-windows, path: dist }
@@ -84,7 +84,7 @@ jobs:
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: actions/download-artifact@v8
         with: { pattern: dist-*, merge-multiple: true, path: dist }
-      - run: cd dist && sha256sum -c netglobe-linux-x86_64.sha256 && tr -d '\r' < netglobe-windows-x86_64.exe.sha256 | sha256sum -c
+      - run: cd dist && sha256sum -c netglobe-linux-x86_64.sha256 && tr -d '\r' < netglobe-windows-x86_64.zip.sha256 | sha256sum -c
       - run: gh release create "$GITHUB_REF_NAME" dist/* --title "netglobe $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

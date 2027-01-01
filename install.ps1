@@ -76,29 +76,32 @@ param(
     # Windows PowerShell 5.1 may still start with older protocols.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $name = 'netglobe-windows-x86_64.exe'
-    $download = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).exe"
+    $name = 'netglobe-windows-x86_64.zip'
+    $work = Join-Path ([IO.Path]::GetTempPath()) "netglobe-install-$([guid]::NewGuid())"
+    $download = Join-Path $work $name
     try {
         Write-Host 'Downloading netglobe ...'
+        New-Item $work -ItemType Directory | Out-Null
         Invoke-WebRequest "$Source/$name" -OutFile $download -UseBasicParsing
         $sums = (Invoke-WebRequest "$Source/$name.sha256" -UseBasicParsing).Content
         if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
         $hash = (Get-FileHash $download -Algorithm SHA256).Hash
         if ($hash -ne ($sums.Trim() -split '\s+')[0]) { throw 'The checksum does not match. Nothing was installed.' }
+        Expand-Archive $download $work
 
         $restart = Stop-Netglobe
         New-Item $folder -ItemType Directory -Force | Out-Null
         # Renaming works even while the old file is still locked, overwriting does not.
         $old = Join-Path $folder "$([guid]::NewGuid()).old"
         Invoke-Patiently { if (Test-Path $exe) { Move-Item $exe $old } }
-        try { Invoke-Patiently { Move-Item $download $exe } } catch {
+        try { Invoke-Patiently { Move-Item (Join-Path $work 'netglobe.exe') $exe } } catch {
             if (Test-Path $old) { Move-Item $old $exe }
             throw
         }
         # What is still locked now goes with the next update.
         Remove-Item (Join-Path $folder '*.old') -Force -ErrorAction SilentlyContinue
     } finally {
-        if (Test-Path $download) { Remove-Item $download -Force }
+        if (Test-Path $work) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
