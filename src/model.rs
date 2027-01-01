@@ -177,7 +177,7 @@ impl Side {
     pub fn color(self) -> [u8; 3] {
         match self {
             Side::Local => [64, 150, 255],
-            Side::External => [255, 56, 68],
+            Side::External => [255, 64, 72],
         }
     }
 

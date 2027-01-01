@@ -9,6 +9,7 @@ mod globe;
 mod ipfilter;
 mod laser;
 mod learn;
+mod logo;
 mod map;
 mod model;
 mod projection;
@@ -66,7 +67,7 @@ fn main() -> ExitCode {
 }
 
 fn window(demo: bool) -> Result<(), String> {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?;
+    let icon = logo::window_icon(settings::Theme::Classic);
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_title("netglobe")
         .with_app_id("netglobe")

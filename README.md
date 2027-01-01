@@ -1,4 +1,9 @@
-# netglobe
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="netglobe" width="420">
+  </picture>
+</h1>
 
 See live on a world map which program on your PC talks to which server, and learn on the way how network traffic works. For Windows and Linux.
 

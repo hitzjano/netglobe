@@ -17,6 +17,7 @@ use crate::geo::{self, GeoDb};
 use crate::ipfilter::Scope;
 use crate::laser;
 use crate::learn::{self, Page};
+use crate::logo::{self, Logo};
 use crate::map::{self, City, Map};
 use crate::model::{self, Category, ColorBy, Connection, Group, GroupKey, ProgramColors, Side};
 use crate::projection::{self, Camera, Globe, View};
@@ -129,6 +130,7 @@ pub struct App {
     settings: Settings,
     home: Option<Home>,
     map: Map,
+    logo: Logo,
     cities: Vec<City>,
     view: View,
     globe: Globe,
@@ -159,11 +161,10 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let shared = worker::start(demo, move || ctx.request_repaint());
         let settings = if demo { Settings::default() } else { Settings::load() };
-        style(&cc.egui_ctx, settings.theme);
         shared.ping.store(settings.ping == Some(true), Relaxed);
         let home = if demo { Some(crate::demo::home()) } else { settings.home.clone() };
         let no_database = || crate::settings::data_dir().and_then(|d| GeoDb::open(&d)).is_none();
-        Self {
+        let app = Self {
             demo,
             software_rendering: software_rendering(cc),
             shared,
@@ -174,6 +175,7 @@ impl App {
             home,
             settings,
             map: Map::new(),
+            logo: Logo::default(),
             cities: map::cities().into_iter().filter(|c| c.rank <= 6).collect(),
             view: View::default(),
             connections: Arc::default(),
@@ -191,7 +193,14 @@ impl App {
             learn: false,
             page: Page::Start,
             about: false,
-        }
+        };
+        app.use_theme(&cc.egui_ctx);
+        app
+    }
+
+    fn use_theme(&self, ctx: &Context) {
+        style(ctx, self.settings.theme);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(logo::window_icon(self.settings.theme)))));
     }
 
     fn save(&mut self) {
@@ -326,8 +335,8 @@ impl eframe::App for App {
 impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("netglobe").size(17.0).strong().color(ui.visuals().hyperlink_color));
+        ui.horizontal_wrapped(|ui| {
+            self.logo.show(ui, self.settings.theme, 32.0);
             if self.demo {
                 ui.label(RichText::new("DEMO, invented data").small().color(Color32::BLACK).background_color(AMBER));
             }
@@ -786,10 +795,24 @@ impl App {
 }
 
 fn story(c: &Connection) -> String {
+    let name = c.program.as_deref().unwrap_or("A program the system does not name");
+    let other = match c.scope {
+        Scope::Loopback => Some("another program on this PC"),
+        Scope::Multicast => Some("a group of devices in your local network"),
+        Scope::Local => Some("a device in your local network"),
+        _ => None,
+    };
+    match (other, c.incoming, c.key.transport) {
+        (Some(other), true, _) => {
+            return format!("{}{} connected to {name} on this PC.", other[..1].to_uppercase(), &other[1..]);
+        }
+        (Some(other), _, Transport::Tcp) => return format!("{name} opened a connection to {other}."),
+        (Some(other), _, Transport::Udp) => return format!("{name} exchanges UDP packets with {other}."),
+        _ => {}
+    }
     let who = c.geo.network.as_deref().map_or("a server".to_owned(), |n| format!("a server of {n}"));
     let place = match &c.geo.place {
         Some(p) => format!(" near {}", p.name()),
-        None if c.scope != Scope::Public => " in your local network".into(),
         None => String::new(),
     };
     let program = c.program.as_deref().unwrap_or("A program the system does not name");
@@ -1045,7 +1068,7 @@ impl App {
             });
         });
         if before != self.settings {
-            style(ui.ctx(), self.settings.theme);
+            self.use_theme(ui.ctx());
             self.save();
         }
     }
@@ -1490,7 +1513,8 @@ impl App {
         let mut close = false;
         let modal = Modal::new(Id::unique("about")).show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.heading(format!("netglobe {}", env!("CARGO_PKG_VERSION")));
+            self.logo.show(ui, self.settings.theme, 64.0);
+            ui.strong(format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.label("Shows which program talks to which server. It only watches: it blocks nothing, reads no contents and reports nothing to anybody.");
             ui.add_space(6.0);
             ui.hyperlink_to("Source code, MIT license", env!("CARGO_PKG_REPOSITORY"));
