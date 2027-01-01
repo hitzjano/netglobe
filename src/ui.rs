@@ -1,6 +1,6 @@
 //! The window: map with arcs, list, details and dialogs.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use crate::learn::{self, Page};
 use crate::map::{self, City, Map};
 use crate::model::{self, Category, ColorBy, Connection, Group, GroupKey, ProgramColors};
 use crate::projection::{self, View};
-use crate::services;
+use crate::services::{self, Kind};
 use crate::settings::{Home, Settings};
 use crate::worker::{self, Download, Shared, lock};
 
@@ -39,6 +39,41 @@ enum Selection {
 enum Sort {
     Newest,
     Program,
+}
+
+/// Which kinds of traffic are shown.
+#[derive(Clone, Default, PartialEq)]
+struct TrafficFilter {
+    /// `None` for both.
+    transport: Option<Transport>,
+    /// Empty for all.
+    kinds: BTreeSet<Kind>,
+}
+
+impl TrafficFilter {
+    fn allows(&self, c: &Connection) -> bool {
+        self.transport.is_none_or(|t| t == c.key.transport) && self.allows_kind(c.kind)
+    }
+
+    fn allows_kind(&self, kind: Kind) -> bool {
+        self.kinds.is_empty() || self.kinds.contains(&kind)
+    }
+
+    fn toggle(&mut self, kind: Kind) {
+        if !self.kinds.remove(&kind) {
+            self.kinds.insert(kind);
+        }
+    }
+
+    fn label(&self) -> String {
+        let kinds: Vec<&str> = self.kinds.iter().map(|k| k.label()).collect();
+        match (self.transport, kinds.as_slice()) {
+            (None, []) => "All traffic".into(),
+            (Some(t), []) => format!("Only {}", t.label()),
+            (None, [..]) => kinds.join(", "),
+            (Some(t), [..]) => format!("{}: {}", t.label(), kinds.join(", ")),
+        }
+    }
 }
 
 /// One line in the list.
@@ -76,7 +111,7 @@ pub struct App {
     paused_at: Option<Instant>,
     search: String,
     program: Option<String>,
-    hidden: HashSet<Category>,
+    traffic: TrafficFilter,
     sort: Sort,
     selected: Option<Selection>,
     scroll_to_selected: bool,
@@ -112,7 +147,7 @@ impl App {
             paused_at: None,
             search: String::new(),
             program: None,
-            hidden: HashSet::new(),
+            traffic: TrafficFilter::default(),
             sort: Sort::Newest,
             selected: None,
             scroll_to_selected: false,
@@ -147,16 +182,13 @@ impl App {
         }
     }
 
-    /// Search and program filter, but not the legend.
+    /// Search and program filter.
     fn matches(&self, c: &Connection) -> bool {
         self.program.as_ref().is_none_or(|p| c.program() == p) && matches_search(c, &self.search)
     }
 
     fn visible(&self, c: &Connection) -> bool {
-        c.key.remote.is_some()
-            && self.in_scope(c)
-            && self.matches(c)
-            && !self.hidden.contains(&Category::of(c, self.settings.color_by))
+        c.key.remote.is_some() && self.in_scope(c) && self.matches(c) && self.traffic.allows(c)
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -173,7 +205,12 @@ impl App {
         if self.settings.show_unknown_peers {
             let mut sockets: BTreeMap<(Option<String>, Option<u32>), Vec<u16>> = BTreeMap::new();
             for c in self.connections.iter() {
-                if c.key.remote.is_none() && c.ended.is_none() && c.scope != Scope::Loopback && self.matches(c) {
+                if c.key.remote.is_none()
+                    && c.ended.is_none()
+                    && c.scope != Scope::Loopback
+                    && self.matches(c)
+                    && self.traffic.allows(c)
+                {
                     sockets.entry((c.program.clone(), c.pid)).or_default().push(c.key.local.1);
                 }
             }
@@ -220,8 +257,8 @@ impl eframe::App for App {
                 self.program_colors.assign(program);
             }
         }
-        // The selected connection may be gone.
-        if self.selected.is_some() && !self.connections.iter().any(|c| self.is_selected(c)) {
+        // The selected connection may be gone or filtered out.
+        if self.selected.is_some() && !self.connections.iter().any(|c| self.is_selected(c) && self.visible(c)) {
             self.selected = None;
         }
         let now = self.paused_at.unwrap_or_else(Instant::now);
@@ -262,13 +299,13 @@ impl App {
                     }
                 });
             self.program = chosen;
+            self.traffic_menu(ui);
             ui.separator();
             ui.label("Color:");
             let before = self.settings.color_by;
             ui.selectable_value(&mut self.settings.color_by, ColorBy::Protocol, "Protocol");
             ui.selectable_value(&mut self.settings.color_by, ColorBy::Program, "Program");
             if before != self.settings.color_by {
-                self.hidden.clear();
                 if matches!(self.selected, Some(Selection::Group(_))) {
                     self.selected = None;
                 }
@@ -286,6 +323,34 @@ impl App {
             ui.menu_button("Menu", |ui| self.menu(ui));
         });
         ui.add_space(4.0);
+    }
+
+    fn traffic_menu(&mut self, ui: &mut Ui) {
+        let filter = &mut self.traffic;
+        ComboBox::from_id_salt("traffic")
+            .width(130.0)
+            .height(420.0)
+            .truncate()
+            .selected_text(filter.label())
+            // Stay open, so that several kinds can be chosen.
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.radio_value(&mut filter.transport, None, "TCP and UDP");
+                ui.radio_value(&mut filter.transport, Some(Transport::Tcp), "Only TCP");
+                ui.radio_value(&mut filter.transport, Some(Transport::Udp), "Only UDP");
+                ui.separator();
+                let mut all = filter.kinds.is_empty();
+                if ui.checkbox(&mut all, "All kinds").clicked() {
+                    filter.kinds.clear();
+                }
+                for kind in Kind::ALL {
+                    let mut on = filter.kinds.contains(&kind);
+                    let text = RichText::new(kind.label()).color(rgb(kind.color()));
+                    if ui.checkbox(&mut on, text).on_hover_text(kind.explanation()).clicked() {
+                        filter.toggle(kind);
+                    }
+                }
+            });
     }
 
     fn menu(&mut self, ui: &mut Ui) {
@@ -334,10 +399,13 @@ impl App {
         ui.horizontal(|ui| {
             let alive = || self.connections.iter().filter(|c| c.ended.is_none() && c.key.remote.is_some());
             let count = |t: Transport| alive().filter(|c| c.scope == Scope::Public && c.key.transport == t).count();
+            ui.weak("This computer:").on_hover_text(
+                "netglobe only sees the connections of the computer it runs on, not those of other devices in your home.",
+            );
             ui.label(format!("{} TCP", count(Transport::Tcp)));
             ui.label(format!("{} UDP", count(Transport::Udp)));
             let local = alive().filter(|c| matches!(c.scope, Scope::Local | Scope::Multicast)).count();
-            ui.weak(format!("{local} in the local network"));
+            ui.weak(format!("{local} to the local network"));
             let failed = match &*lock(&self.shared.download) {
                 Download::Running(p) => {
                     let (received, total) = (p.received.load(Relaxed) as f32, p.total.load(Relaxed) as f32);
@@ -386,8 +454,14 @@ impl App {
         let rows = self.rows();
         let connections = rows.iter().filter(|r| matches!(r, Row::Connection(_))).count();
         ui.add_space(4.0);
+        let filtered = !self.search.is_empty() || self.program.is_some() || self.traffic != TrafficFilter::default();
         ui.horizontal(|ui| {
             ui.strong(format!("{connections} connection{}", if connections == 1 { "" } else { "s" }));
+            if filtered && ui.small_button("Clear filters").clicked() {
+                self.search.clear();
+                self.program = None;
+                self.traffic = TrafficFilter::default();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.selectable_value(&mut self.sort, Sort::Program, "By program");
                 ui.selectable_value(&mut self.sort, Sort::Newest, "Newest");
@@ -396,7 +470,6 @@ impl App {
         ui.separator();
         if rows.is_empty() {
             ui.add_space(20.0);
-            let filtered = !self.search.is_empty() || self.program.is_some() || !self.hidden.is_empty();
             let text = if filtered { "Nothing matches the filters." } else { "No connections right now." };
             ui.vertical_centered(|ui| ui.weak(text));
             return;
@@ -863,7 +936,12 @@ impl App {
     fn legend(&mut self, ui: &mut Ui, rect: Rect) {
         let mut counts: BTreeMap<Category, (usize, bool)> = BTreeMap::new();
         for c in self.connections.iter() {
-            if c.ended.is_none() && c.key.remote.is_some() && self.in_scope(c) && self.matches(c) {
+            // What the legend itself switches stays listed, otherwise it could not be switched back.
+            let allowed = match self.settings.color_by {
+                ColorBy::Protocol => self.matches(c) && self.traffic.transport.is_none_or(|t| t == c.key.transport),
+                ColorBy::Program => matches_search(c, &self.search) && self.traffic.allows(c),
+            };
+            if c.ended.is_none() && c.key.remote.is_some() && self.in_scope(c) && allowed {
                 let entry = counts.entry(Category::of(c, self.settings.color_by)).or_insert((0, true));
                 entry.0 += 1;
                 entry.1 &= c.key.transport == Transport::Udp;
@@ -875,12 +953,13 @@ impl App {
         // Solid lines first, then dashed ones, the most used on top.
         let mut entries: Vec<_> = counts.into_iter().collect();
         entries.sort_by_key(|(_, (count, udp))| (*udp, std::cmp::Reverse(*count)));
-        let height = entries.len().min(12) as f32 * 20.0 + 46.0;
+        let height = entries.len().min(12) as f32 * 20.0 + 60.0;
         let area = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - height - 10.0), vec2(190.0, height));
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             egui::Frame::new().fill(PANEL.gamma_multiply(0.9)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new("solid = TCP, dashed = UDP").small().weak());
+                ui.label(RichText::new("click a line to filter").small().weak());
                 for (category, (count, udp)) in entries.into_iter().take(12) {
                     self.legend_entry(ui, category, count, udp);
                 }
@@ -889,7 +968,12 @@ impl App {
     }
 
     fn legend_entry(&mut self, ui: &mut Ui, category: Category, count: usize, udp: bool) {
-        let off = self.hidden.contains(&category);
+        let off = match &category {
+            Category::Kind(kind) => !self.traffic.allows_kind(*kind),
+            Category::Program(name) => {
+                self.program.as_ref().is_some_and(|p| p != name.as_deref().unwrap_or(model::UNKNOWN))
+            }
+        };
         let (rect, response) = ui.allocate_exact_size(vec2(174.0, 18.0), Sense::click());
         let painter = ui.painter_at(rect);
         if response.hovered() {
@@ -906,7 +990,7 @@ impl App {
         }
         let (name, hint) = match &category {
             Category::Kind(kind) => (kind.label(), kind.explanation()),
-            Category::Program(Some(name)) => (name.as_str(), "Click to hide or show this program."),
+            Category::Program(Some(name)) => (name.as_str(), "Click to show only this program, and again to show all."),
             Category::Program(None) => (
                 model::UNKNOWN,
                 "The system does not tell who owns these. Common for system services, no sign of danger.",
@@ -915,8 +999,14 @@ impl App {
         paint_left(&painter, pos2(rect.left() + 33.0, y), one_line(name, FontId::proportional(12.5), text, 105.0));
         painter.text(pos2(rect.right() - 4.0, y), Align2::RIGHT_CENTER, count, FontId::proportional(12.5), text);
         let clicked = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked();
-        if clicked && !self.hidden.remove(&category) {
-            self.hidden.insert(category);
+        if clicked {
+            match category {
+                Category::Kind(kind) => self.traffic.toggle(kind),
+                Category::Program(name) => {
+                    let name = name.unwrap_or_else(|| model::UNKNOWN.into());
+                    self.program = if self.program.as_ref() == Some(&name) { None } else { Some(name) };
+                }
+            }
         }
     }
 
@@ -1240,6 +1330,30 @@ mod tests {
         assert_eq!(duration(Duration::from_secs(59)), "59s");
         assert_eq!(duration(Duration::from_secs(61)), "1m 01s");
         assert_eq!(duration(Duration::from_secs(7260)), "2h 01m");
+    }
+
+    #[test]
+    fn traffic_filter() {
+        let all = model::Tracker::default().update(crate::demo::sockets(1), Instant::now(), crate::demo::locate);
+        let count = |f: &TrafficFilter| all.iter().filter(|c| f.allows(c)).count();
+        let mut filter = TrafficFilter::default();
+        assert_eq!((count(&filter), filter.label().as_str()), (all.len(), "All traffic"));
+
+        filter.toggle(Kind::Https);
+        assert!(count(&filter) > 0 && all.iter().filter(|c| filter.allows(c)).all(|c| c.kind == Kind::Https));
+        let https = count(&filter);
+        filter.toggle(Kind::Quic);
+        assert!(count(&filter) > https);
+        assert_eq!(filter.label(), "HTTPS, QUIC");
+        filter.transport = Some(Transport::Tcp);
+        assert_eq!(count(&filter), https, "QUIC is never TCP");
+
+        filter.toggle(Kind::Https);
+        filter.toggle(Kind::Quic);
+        assert_eq!(filter.label(), "Only TCP");
+        let tcp = count(&filter);
+        filter.transport = Some(Transport::Udp);
+        assert_eq!(tcp + count(&filter), all.len());
     }
 
     #[test]

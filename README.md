@@ -5,7 +5,7 @@ See live on a world map which program on your PC talks to which server, and lear
 ![netglobe with invented demo data](docs/screenshot.png)
 
 - Arcs from your place to the approximate location of each server. **Solid lines are TCP, dashed lines are UDP**, and every kind of traffic has its own color: HTTPS, QUIC, DNS, mail, calls, VPN and more. You can also color by program.
-- A list with program, PID, address, port, place and duration, with search and filters
+- A list with program, PID, address, port, place and duration, with search and filters, for example only HTTPS, only UDP or only one program
 - Click an arc or a list entry: a short story explains who talks to whom, what the port means, and how long light would need for the distance
 - "How traffic works": six short lessons with pictures, from packets to DNS
 - New connections flash, ended ones fade out, many connections to one place share an arc
@@ -50,6 +50,7 @@ Add `--purge` or `-Purge` to also delete your settings and the location database
 
 ## What you see, and what you don't
 
+- **Only this computer:** other devices in your home are not visible. In a virtual machine you see only the virtual machine.
 - **Places are approximate.** The database often knows the right country and often the wrong city.
 - **CDN and anycast:** big services answer from many places at once. The map can only name one, and it may be on the wrong continent.
 - **VPN:** all traffic goes to the VPN server first, so the map ends there.

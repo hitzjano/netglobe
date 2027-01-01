@@ -293,6 +293,10 @@ fn limits(ui: &mut Ui) {
         ui,
         &[
             (
+                "Only this computer",
+                "You see what the computer netglobe runs on talks to. The phone or TV in the same home is invisible, because its traffic never passes this computer. In a virtual machine you see only the virtual machine.",
+            ),
+            (
                 "Places are approximate",
                 "The database knows where an address is registered or probably used. It is often right about the country and often wrong about the city.",
             ),
