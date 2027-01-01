@@ -42,9 +42,17 @@ param(
         return $true
     }
 
+    # Windows can keep a program file locked for a moment after the program has ended.
+    function Invoke-Patiently([scriptblock]$Action) {
+        foreach ($try in 1..20) {
+            try { & $Action; return } catch { if ($try -eq 20) { throw } }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+
     if ($Uninstall) {
         $null = Stop-Netglobe
-        if (Test-Path $folder) { Remove-Item $folder -Recurse -Force }
+        Invoke-Patiently { if (Test-Path $folder) { Remove-Item $folder -Recurse -Force } }
         if (Test-Path $shortcut) { Remove-Item $shortcut -Force }
         Set-UserPath { param($entries) $entries }
         if ($Purge) {
@@ -80,7 +88,15 @@ param(
 
         $restart = Stop-Netglobe
         New-Item $folder -ItemType Directory -Force | Out-Null
-        Move-Item $download $exe -Force
+        # Renaming works even while the old file is still locked, overwriting does not.
+        $old = Join-Path $folder "$([guid]::NewGuid()).old"
+        Invoke-Patiently { if (Test-Path $exe) { Move-Item $exe $old } }
+        try { Invoke-Patiently { Move-Item $download $exe } } catch {
+            if (Test-Path $old) { Move-Item $old $exe }
+            throw
+        }
+        # What is still locked now goes with the next update.
+        Remove-Item (Join-Path $folder '*.old') -Force -ErrorAction SilentlyContinue
     } finally {
         if (Test-Path $download) { Remove-Item $download -Force }
     }
