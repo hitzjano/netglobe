@@ -6,6 +6,8 @@ use std::net::IpAddr;
 use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::timing::{Meter, Traffic};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Transport {
     Tcp,
@@ -50,11 +52,14 @@ pub struct Socket {
     pub incoming: bool,
     /// Name of the program, `None` if the system does not tell.
     pub program: Option<String>,
+    /// Only for TCP, `None` if the system does not tell.
+    pub traffic: Option<Traffic>,
 }
 
 #[derive(Default)]
 pub struct Capture {
     names: HashMap<u32, Option<String>>,
+    meter: Meter,
 }
 
 impl Capture {
@@ -106,17 +111,29 @@ impl Capture {
                             owner: pid.filter(|_| remote.is_none()),
                         };
                         if seen.insert(key.clone()) {
-                            sockets.push(Socket { key, pid, state: State::Stateless, incoming: false, program: None });
+                            sockets.push(Socket {
+                                key,
+                                pid,
+                                state: State::Stateless,
+                                incoming: false,
+                                program: None,
+                                traffic: None,
+                            });
                         }
                     }
                     continue;
                 }
             };
             if seen.insert(key.clone()) {
-                sockets.push(Socket { key, pid, state, incoming, program: None });
+                sockets.push(Socket { key, pid, state, incoming, program: None, traffic: None });
             }
         }
         self.name(&mut sockets);
+        let ends = |s: &Socket| s.key.remote.filter(|_| s.key.transport == Transport::Tcp).map(|r| (s.key.local, r));
+        let traffic = self.meter.read(&sockets.iter().filter_map(ends).collect::<Vec<_>>());
+        for s in &mut sockets {
+            s.traffic = ends(s).and_then(|e| traffic.get(&e).copied());
+        }
         Ok(sockets)
     }
 

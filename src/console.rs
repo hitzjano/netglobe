@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::ipfilter::Scope;
 use crate::model::Connection;
-use crate::worker;
+use crate::{timing, worker};
 
 pub fn run(demo: bool, once: bool) -> Result<(), String> {
     let (sender, receiver) = mpsc::channel();
@@ -26,8 +26,8 @@ pub fn run(demo: bool, once: bool) -> Result<(), String> {
 
 fn table(connections: &[Connection], now: Instant) -> String {
     let mut text = format!(
-        "{:<22} {:>7} {:<5} {:<10} {:<46} {:>5} {:<8} {}\n",
-        "PROGRAM", "PID", "PROTO", "KIND", "REMOTE", "AGE", "SCOPE", "PLACE"
+        "{:<22} {:>7} {:<5} {:<10} {:<46} {:>5} {:<8} {:>7} {:<8} {:<8} {}\n",
+        "PROGRAM", "PID", "PROTO", "KIND", "REMOTE", "AGE", "SCOPE", "TRAVEL", "SEEN", "SENT", "PLACE"
     );
     let mut hidden = 0;
     for c in connections.iter().filter(|c| c.ended.is_none() && c.scope != Scope::Loopback) {
@@ -39,7 +39,7 @@ fn table(connections: &[Connection], now: Instant) -> String {
         let place = c.geo.place.as_ref().map(|p| p.name()).unwrap_or_default();
         let network = c.geo.network.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
         text += &format!(
-            "{:<22} {:>7} {:<5} {:<10} {}{:<45} {:>4}s {:<8} {place}{network}\n",
+            "{:<22} {:>7} {:<5} {:<10} {}{:<45} {:>4}s {:<8} {:>7} {:<8} {:<8} {place}{network}\n",
             c.program(),
             c.pid.map_or("-".into(), |p| p.to_string()),
             c.key.transport.label(),
@@ -48,6 +48,9 @@ fn table(connections: &[Connection], now: Instant) -> String {
             remote,
             c.age(now).as_secs(),
             format!("{:?}", c.scope),
+            c.round_trip().map_or("-".into(), timing::milliseconds),
+            timing::clock(c.noticed),
+            c.traffic.and_then(|t| t.last_sent).map_or("-".into(), timing::clock),
         );
     }
     text + &format!("{hidden} UDP sockets without a visible destination\n")

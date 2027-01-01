@@ -9,6 +9,7 @@ See live on a world map which program on your PC talks to which server, and lear
 - A list with program, PID, address, port, place and duration, with search and filters, for example only HTTPS, only UDP, only port 22 or only one program
 - Click an arc or a list entry: a short story explains who talks to whom, what the port means, and how long light would need for the distance
 - "How traffic works": six short lessons with pictures, from packets to DNS
+- **Travel time and time of day:** how many milliseconds a packet needs there and back, when a connection started, when data was last sent and received, and how much (see the limits below)
 - New connections flash, ended ones fade out, many connections to one place share an arc
 - IPv4 and IPv6, no administrator rights needed
 
@@ -47,7 +48,7 @@ Add `--purge` or `-Purge` to also delete your settings and the location database
 ## First start
 
 1. Choose your city. It is stored on your computer only.
-2. Allow the download of the location database (about 65 MB, 135 MB on disk). This is the only time netglobe itself uses the internet. Addresses are looked up on your computer. Without the database the list works, but there are no arcs.
+2. Allow the download of the location database (about 65 MB, 135 MB on disk). Apart from this, netglobe itself only uses the internet if you switch on pings on Windows. Addresses are looked up on your computer. Without the database the list works, but there are no arcs.
 
 `netglobe --demo` shows invented connections. `netglobe --console` prints the list as text.
 
@@ -60,6 +61,7 @@ Add `--purge` or `-Purge` to also delete your settings and the location database
 - **UDP is only partly visible.** The system reveals the destination only if a program ties its socket to one. Chromium does this for HTTP/3 (QUIC), Firefox does not. Such sockets are in the list with program and port as "destination hidden", without an arc. On Windows, UDP destinations come from an undocumented system function, tested on Windows 11; where it is missing, they are hidden too.
 - **The kind of traffic is a guess** from the port number.
 - **Very short connections** can be missed, because netglobe looks once per second. DNS lookups are the usual case.
+- **Times:** Linux tells the travel time and the time of the last data for every TCP connection, but not for UDP. Windows tells them only to programs that run as administrator. Without that, netglobe can measure the travel time with a ping to each connected server, twice a minute. It asks first. Some servers do not answer pings.
 - **"unknown" programs** are normal: without administrator rights, Linux does not say who owns the connections of other users and system services.
 
 ## Resource use

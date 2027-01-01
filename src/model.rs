@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::capture::{Key, Socket, State, Transport};
 use crate::geo::{Geo, Place};
 use crate::ipfilter::Scope;
 use crate::services::{self, Kind};
+use crate::timing::Traffic;
 
 /// How long a new connection glows and an ended one stays visible.
 pub const GLOW: Duration = Duration::from_millis(2500);
@@ -30,11 +31,21 @@ pub struct Connection {
     /// It was there before netglobe looked for the first time, so its real age is unknown.
     pub preexisting: bool,
     pub ended: Option<Instant>,
+    /// Time of day when netglobe noticed it.
+    pub noticed: SystemTime,
+    pub traffic: Option<Traffic>,
+    /// Travel time there and back, measured with a ping.
+    pub ping: Option<Duration>,
 }
 
 impl Connection {
     pub fn program(&self) -> &str {
         self.program.as_deref().unwrap_or(UNKNOWN)
+    }
+
+    /// Travel time there and back.
+    pub fn round_trip(&self) -> Option<Duration> {
+        self.traffic.and_then(|t| t.round_trip).or(self.ping)
     }
 
     pub fn age(&self, now: Instant) -> Duration {
@@ -90,6 +101,7 @@ impl Tracker {
                 }
                 Some(socket) => {
                     c.state = socket.state;
+                    c.traffic = socket.traffic.or(c.traffic);
                     // A closing connection loses its process, keep what was known.
                     if socket.pid.is_some() {
                         c.pid = socket.pid;
@@ -124,6 +136,9 @@ impl Tracker {
                 since: now,
                 preexisting: first,
                 ended: None,
+                noticed: SystemTime::now(),
+                traffic: s.traffic,
+                ping: None,
                 key: key.clone(),
             };
             self.next_id += 1;
@@ -269,6 +284,7 @@ mod tests {
             state: State::Open,
             incoming: false,
             program: program.map(Into::into),
+            traffic: None,
         }
     }
 

@@ -1,11 +1,13 @@
 //! Invented connections for tests and screenshots. The addresses are reserved for documentation and belong to nobody.
 
 use std::net::IpAddr;
+use std::time::{Duration, SystemTime};
 
 use crate::capture::{Key, Socket, State, Transport};
 use crate::geo::{Geo, Place};
 use crate::ipfilter::{self, Scope};
 use crate::settings::Home;
+use crate::timing::Traffic;
 
 struct Entry {
     program: Option<(&'static str, u32)>,
@@ -59,6 +61,18 @@ pub fn home() -> Home {
     Home { city: "Zurich".into(), country: "Switzerland".into(), lat: 47.37, lon: 8.55 }
 }
 
+fn traffic(position: (f64, f64), phase: u64) -> Traffic {
+    let km = crate::projection::distance_km((home().lat, home().lon), position);
+    let now = SystemTime::now();
+    Traffic {
+        round_trip: Some(Duration::from_secs_f64((5.0 + km / 100.0 * 1.5) / 1000.0)),
+        sent: 2_400 + phase * 310,
+        received: 48_000 + phase * 9_700,
+        last_sent: now.checked_sub(Duration::from_secs(phase % 9)),
+        last_received: now.checked_sub(Duration::from_secs(phase % 4)),
+    }
+}
+
 /// The sockets after so many seconds. The same second always gives the same result.
 pub fn sockets(second: u64) -> Vec<Socket> {
     let mut sockets = Vec::new();
@@ -89,6 +103,7 @@ pub fn sockets(second: u64) -> Vec<Socket> {
                 },
                 incoming: false,
                 program: e.program.map(|p| p.0.into()),
+                traffic: (e.transport == Transport::Tcp).then(|| traffic(e.position, phase)),
             });
         }
     }
@@ -98,7 +113,14 @@ pub fn sockets(second: u64) -> Vec<Socket> {
         remote: Some(("198.51.100.90".parse().expect("valid address"), 51544)),
         owner: None,
     };
-    sockets.push(Socket { key, pid: Some(811), state: State::Open, incoming: true, program: Some("sshd".into()) });
+    sockets.push(Socket {
+        key,
+        pid: Some(811),
+        state: State::Open,
+        incoming: true,
+        program: Some("sshd".into()),
+        traffic: Some(traffic((40.42, -3.7), second)),
+    });
     sockets
 }
 

@@ -226,8 +226,8 @@ impl<'a> Painter<'a> {
     /// Brightness from 0 to 1. Deserts and snow shine, water is dark.
     fn night_ground(&self, lon: f32, lat: f32, land: f32, line: f32) -> f32 {
         let relief = self.scene.relief.map_or(0.0, |r| sample(r, lon, lat));
-        let water = 0.19 + 0.95 * relief;
-        let ground = 0.46 + 0.56 * relief.powf(0.75);
+        let water = 0.15 + 0.80 * relief;
+        let ground = 0.40 + 0.46 * relief.powf(0.75);
         (water + (ground - water) * land) * (1.0 - 0.38 * line)
     }
 

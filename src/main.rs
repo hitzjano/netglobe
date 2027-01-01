@@ -13,6 +13,7 @@ mod model;
 mod projection;
 mod services;
 mod settings;
+mod timing;
 mod udp;
 mod ui;
 mod worker;

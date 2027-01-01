@@ -21,12 +21,13 @@ use crate::model::{self, Category, ColorBy, Connection, Group, GroupKey, Program
 use crate::projection::{self, Camera, Globe, View};
 use crate::services::{self, Kind};
 use crate::settings::{Home, Settings, Theme};
+use crate::timing::{self, bytes, clock, milliseconds};
 use crate::worker::{self, Download, Shared, lock};
 
 /// Frames per second of the arc animation. More would look only slightly smoother but cost more CPU.
 const FRAME: Duration = Duration::from_millis(50);
 /// From this zoom on all ends of arcs have a name.
-const ROW: f32 = 46.0;
+const ROW: f32 = 60.0;
 const DB_IP: &str = "https://db-ip.com";
 
 #[derive(Clone, PartialEq)]
@@ -151,6 +152,7 @@ impl App {
         let shared = worker::start(demo, move || ctx.request_repaint());
         let settings = if demo { Settings::default() } else { Settings::load() };
         style(&cc.egui_ctx, settings.theme);
+        shared.ping.store(settings.ping == Some(true), Relaxed);
         let home = if demo { Some(crate::demo::home()) } else { settings.home.clone() };
         let no_database = || crate::settings::data_dir().and_then(|d| GeoDb::open(&d)).is_none();
         Self {
@@ -263,6 +265,12 @@ impl App {
             }
             None => false,
         }
+    }
+
+    fn set_ping(&mut self, on: bool) {
+        self.settings.ping = Some(on);
+        self.shared.ping.store(on, Relaxed);
+        self.save();
     }
 
     fn animate(&self) -> bool {
@@ -426,6 +434,12 @@ impl App {
         if before != self.settings {
             self.save();
         }
+        if timing::PINGS && !self.demo {
+            let mut ping = self.settings.ping == Some(true);
+            if ui.checkbox(&mut ping, "Measure travel times (ping)").changed() {
+                self.set_ping(ping);
+            }
+        }
         ui.separator();
         if !self.demo {
             if ui.button("Change my location…").clicked() {
@@ -528,6 +542,19 @@ impl App {
                 ui.selectable_value(&mut self.sort, Sort::Newest, "Newest");
             });
         });
+        if timing::PINGS && !self.demo && self.settings.ping.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    AMBER,
+                    "Show travel times? netglobe then pings each server you are connected to, twice a minute.",
+                );
+                for (label, answer) in [("Yes", true), ("No", false)] {
+                    if ui.small_button(label).clicked() {
+                        self.set_ping(answer);
+                    }
+                }
+            });
+        }
         // Somebody who filters for SSH is probably looking for the computer next door.
         let local = |c: &&Connection| {
             matches!(c.scope, Scope::Local | Scope::Multicast)
@@ -591,7 +618,7 @@ impl App {
         let faint = Color32::from_gray(150).gamma_multiply(opacity);
         let small = FontId::proportional(12.0);
         let (left, right) = (rect.left() + 11.0, rect.right() - 6.0);
-        let (first, second) = (rect.top() + 14.0, rect.top() + 33.0);
+        let (first, second, third) = (rect.top() + 14.0, rect.top() + 32.0, rect.top() + 48.0);
 
         let age = match c.ended {
             Some(_) => "ended".to_owned(),
@@ -614,7 +641,15 @@ impl App {
         painter.galley(pos2(start, second - place.size().y / 2.0), place, faint);
         let arrow = if c.incoming { "from" } else { "to" };
         let remote = format!("{arrow} {}", c.key.remote.map(address).unwrap_or_default());
-        paint_left(&painter, pos2(left, second), one_line(&remote, small, faint, start - left - 8.0));
+        paint_left(&painter, pos2(left, second), one_line(&remote, small.clone(), faint, start - left - 8.0));
+
+        let mut times = format!("{} {}", if c.preexisting { "before" } else { "started" }, clock(c.noticed));
+        if let Some(sent) = c.traffic.and_then(|t| t.last_sent) {
+            times += &format!("  ·  last sent {}", clock(sent));
+        }
+        let travel = c.round_trip().map_or(String::new(), milliseconds);
+        let travel = painter.text(pos2(right, third), Align2::RIGHT_CENTER, travel, small.clone(), bright);
+        paint_left(&painter, pos2(left, third), one_line(&times, small, faint, travel.left() - left - 8.0));
 
         let id = c.id;
         if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -639,11 +674,12 @@ impl App {
                 ui.add_space(4.0);
                 for c in members {
                     let text = format!(
-                        "{}  ·  {}  ·  {}  ·  {}",
+                        "{}  ·  {}  ·  {}  ·  {}{}",
                         c.program(),
                         c.kind.label(),
                         c.geo.network.as_deref().unwrap_or("unknown network"),
-                        c.key.remote.map(address).unwrap_or_default()
+                        c.key.remote.map(address).unwrap_or_default(),
+                        c.round_trip().map_or(String::new(), |t| format!("  ·  {}", milliseconds(t)))
                     );
                     if ui.link(text).clicked() {
                         self.selected = Some(Selection::Connection(c.id));
@@ -689,6 +725,19 @@ impl App {
                 let port = services::port_name(c.key.transport, remote.1).map_or(String::new(), |(n, _)| format!("  ({n})"));
                 line("Other side", format!("{}{port}", address(remote)), "Address and port of the other computer. The address finds the computer, the port the program on it.");
             }
+            if let Some(time) = c.round_trip() {
+                let how = if c.traffic.is_some_and(|t| t.round_trip.is_some()) { "measured by the system on this connection" } else { "measured with a ping" };
+                line("Travel time", format!("{} there and back", milliseconds(time)), &format!("How long a packet needs to the other side plus the answer back, {how}. One way is about half of it."));
+            }
+            let (word, hint) = if c.preexisting { ("before ", "It was already there when netglobe started.") } else { ("", "Time of day when netglobe noticed the connection.") };
+            line("Started", format!("{word}{}", clock(c.noticed)), hint);
+            if let Some(t) = &c.traffic {
+                let at = |time: Option<std::time::SystemTime>, n| time.map_or("nothing yet".into(), |at| format!("{}  ({} in total)", clock(at), bytes(n)));
+                line("Last sent", at(t.last_sent, t.sent), "Time of day when this PC last sent data on this connection.");
+                line("Last received", at(t.last_received, t.received), "Time of day when data last arrived on this connection.");
+            } else if cfg!(windows) && c.key.transport == Transport::Tcp {
+                line("Last sent", "only shown to administrators".into(), "Windows gives these times only to programs that run as administrator. Everything else works without.");
+            }
             line("This PC", address(c.key.local), "Your own end. For outgoing connections the system picks a random free port.");
             line("Program", format!("{}, PID {}", c.program(), c.pid.map_or("unknown".into(), |p| p.to_string())), if c.program.is_none() { "Without administrator rights the system does not tell who owns this one. That is common for system services and no sign of danger." } else { "The PID is the number the system gave the running program." });
             let (state, hint) = state(c);
@@ -702,7 +751,7 @@ impl App {
                 line("Place", format!("{} (approximate)", place.name()), "From the DB-IP database. The country is often right, the city often is not.");
                 if let Some(home) = &self.home {
                     let km = projection::distance_km((home.lat, home.lon), (place.lat, place.lon));
-                    line("Distance", format!("{km:.0} km, light needs {:.1} ms there and back", km / 100.0), "Light in a glass fiber travels about 200,000 km per second. A real ping is always longer: cables take detours and routers need time. If your ping is shorter than this, the server is somewhere else.");
+                    line("Distance", format!("{km:.0} km, light needs {:.1} ms there and back{}", km / 100.0, if c.round_trip().is_some_and(|t| t.as_secs_f64() * 1000.0 + 1.0 < km / 100.0) { ". The packets are faster than that, so the server must be closer than the map says." } else { "" }), "Light in a glass fiber travels about 200,000 km per second. A real ping is always longer: cables take detours and routers need time. If your ping is shorter than this, the server is somewhere else.");
                 }
             }
         });
@@ -873,7 +922,7 @@ impl App {
         for (i, arc) in arcs.iter().enumerate() {
             changing |= self.draw_arc(&painter, arc, &connections, now, time, Some(i) == hovered);
         }
-        self.draw_ends(&painter, rect, &arcs, hovered);
+        self.draw_ends(&painter, rect, &arcs, &connections, hovered);
         if let Some((h, facing)) = home.map(|h| camera.place(rect, h.0, h.1))
             && facing > 0.0
         {
@@ -1033,20 +1082,34 @@ impl App {
         let glow = members().map(|c| c.glow(now)).fold(0.0, f32::max);
         let highlighted = hovered || members().any(|c| self.is_selected(c));
         let dimmed = self.selected.is_some() && !highlighted;
-        let strength = opacity * if dimmed { 0.25 } else { 1.0 };
-        let color = rgb(arc.group.key.category.color(&self.program_colors));
-        let width = 1.3 + (arc.group.members.len() as f32).ln() * 0.45 + if highlighted { 1.2 } else { 0.0 };
+        let strength = opacity
+            * if !dimmed {
+                1.0
+            } else if self.night() {
+                0.6
+            } else {
+                0.25
+            };
+        let night = self.night();
+        let mut color = rgb(arc.group.key.category.color(&self.program_colors));
+        if night {
+            color = color.lerp_to_gamma(Color32::WHITE, 0.3);
+        }
+        let width = if night { 2.6 } else { 1.3 }
+            + (arc.group.members.len() as f32).ln() * 0.45
+            + if highlighted { 1.2 } else { 0.0 };
 
         let halo = strength * (0.10 + 0.45 * glow + if highlighted { 0.18 } else { 0.0 });
         for part in arc.parts() {
-            if self.night() {
+            if night {
                 // A dark edge, otherwise the colors drown in the green.
-                let edge = Color32::from_black_alpha((190.0 * strength) as u8);
-                painter.line(part.to_vec(), Stroke::new(width + 3.0, edge));
+                let edge = Color32::from_black_alpha((225.0 * strength) as u8);
+                painter.line(part.to_vec(), Stroke::new(width + 5.0, edge));
+            } else {
+                painter.line(part.to_vec(), Stroke::new(width + 5.0 + 4.0 * glow, color.gamma_multiply(halo)));
             }
-            painter.line(part.to_vec(), Stroke::new(width + 5.0 + 4.0 * glow, color.gamma_multiply(halo)));
         }
-        let base = if self.night() { 0.9 } else { 0.62 };
+        let base = if night { 1.0 } else { 0.62 };
         let bright = base + (1.0 - base) * glow.max(f32::from(highlighted));
         let line = Stroke::new(width, color.gamma_multiply(strength * bright));
         for part in arc.parts() {
@@ -1063,6 +1126,9 @@ impl App {
             } else {
                 painter.line(part.to_vec(), line);
             }
+        }
+        if night {
+            arrow_heads(painter, arc, width, color.gamma_multiply(strength), strength);
         }
         if self.animate() {
             // Different start times, so that the lights do not move in step.
@@ -1090,7 +1156,14 @@ impl App {
     }
 
     /// One dot per place, with the number of connections.
-    fn draw_ends(&self, painter: &egui::Painter, rect: Rect, arcs: &[DrawnArc], hovered: Option<usize>) {
+    fn draw_ends(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        arcs: &[DrawnArc],
+        connections: &[Connection],
+        hovered: Option<usize>,
+    ) {
         for same_place in arcs.chunk_by(|a, b| a.group.key.spot == b.group.key.spot) {
             let Some(end) = same_place[0].end.filter(|e| rect.contains(*e)) else { continue };
             let count: usize = same_place.iter().map(|a| a.group.members.len()).sum();
@@ -1100,17 +1173,16 @@ impl App {
             if self.night() {
                 brackets(painter, end, radius + 6.0);
             }
-            if count > 1 {
+            let travel =
+                same_place.iter().flat_map(|a| &a.group.members).filter_map(|i| connections[*i].round_trip()).min();
+            let mut label = if count > 1 { count.to_string() } else { String::new() };
+            if let Some(time) = travel {
+                label += if label.is_empty() { "" } else { " · " };
+                label += &milliseconds(time);
+            }
+            if !label.is_empty() {
                 let at = end + vec2(radius + 3.0, -radius - 1.0);
-                shadowed(
-                    painter,
-                    self.night(),
-                    at,
-                    Align2::LEFT_CENTER,
-                    &count.to_string(),
-                    11.5,
-                    Color32::from_gray(225),
-                );
+                shadowed(painter, self.night(), at, Align2::LEFT_CENTER, &label, 11.5, Color32::from_gray(225));
             }
             let is_hovered = hovered.is_some_and(|h| arcs[h].group.key.spot == same_place[0].group.key.spot);
             if is_hovered || self.camera().is_close() {
@@ -1129,6 +1201,9 @@ impl App {
     }
 
     fn tooltip(&self, response: &egui::Response, arc: &DrawnArc, connections: &[Connection]) {
+        let members = || arc.group.members.iter().map(|i| &connections[*i]);
+        let travel = members().filter_map(Connection::round_trip).min();
+        let sent = members().filter_map(|c| c.traffic?.last_sent).max();
         let mut lines: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for c in arc.group.members.iter().map(|i| &connections[*i]) {
             *lines.entry((c.program(), c.kind.label())).or_default() += 1;
@@ -1136,6 +1211,12 @@ impl App {
         response.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_ui_at_pointer(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.strong(arc.group.place.name());
+            if let Some(time) = travel {
+                ui.label(format!("{} there and back", milliseconds(time)));
+            }
+            if let Some(at) = sent {
+                ui.label(format!("last sent {}", clock(at)));
+            }
             for ((program, kind), count) in lines.iter().take(8) {
                 ui.label(format!("{program}, {kind}{}", if *count > 1 { format!(" ×{count}") } else { String::new() }));
             }
@@ -1360,7 +1441,7 @@ impl App {
         let modal = Modal::new(Id::unique("about")).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.heading(format!("netglobe {}", env!("CARGO_PKG_VERSION")));
-            ui.label("Shows which program talks to which server. It only watches: it blocks nothing, reads no contents and sends nothing anywhere.");
+            ui.label("Shows which program talks to which server. It only watches: it blocks nothing, reads no contents and reports nothing to anybody.");
             ui.add_space(6.0);
             ui.hyperlink_to("Source code, MIT license", env!("CARGO_PKG_REPOSITORY"));
             ui.hyperlink_to("IP Geolocation by DB-IP (CC BY 4.0)", DB_IP);
@@ -1488,6 +1569,33 @@ pub fn one_line(text: &str, font: FontId, color: Color32, width: f32) -> LayoutJ
 fn paint_left(painter: &egui::Painter, at: Pos2, job: LayoutJob) {
     let galley = painter.layout_job(job);
     painter.galley(at - vec2(0.0, galley.size().y / 2.0), galley, Color32::WHITE);
+}
+
+/// Shows the direction: away from the side that started the connection.
+fn arrow_heads(painter: &egui::Painter, arc: &DrawnArc, width: f32, color: Color32, strength: f32) {
+    let length: f32 = arc.points.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let places: &[f32] = if length < 45.0 {
+        &[]
+    } else if length < 200.0 {
+        &[0.6]
+    } else {
+        &[0.35, 0.75]
+    };
+    for t in places {
+        let index = ((t * (arc.points.len() - 1) as f32) as usize).min(arc.points.len() - 2);
+        if !arc.seen[index] || !arc.seen[index + 1] {
+            continue;
+        }
+        let (from, to) = (arc.points[index], arc.points[index + 1]);
+        let ahead = (to - from).normalized() * if arc.group.only_incoming { -1.0 } else { 1.0 };
+        let head = |size: f32| {
+            let side = ahead.rot90() * size * 0.75;
+            vec![from + ahead * size, from - ahead * size * 0.7 + side, from - ahead * size * 0.7 - side]
+        };
+        let edge = Color32::from_black_alpha((225.0 * strength) as u8);
+        painter.add(Shape::convex_polygon(head(width * 2.2 + 5.0), edge, Stroke::NONE));
+        painter.add(Shape::convex_polygon(head(width * 2.2 + 1.5), color, Stroke::NONE));
+    }
 }
 
 fn mono(size: f32) -> FontId {

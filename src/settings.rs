@@ -33,6 +33,8 @@ pub struct Settings {
     pub show_unknown_peers: bool,
     /// `None`: only with a graphics card.
     pub animate: Option<bool>,
+    /// Measure travel times with pings. `None`: not asked yet.
+    pub ping: Option<bool>,
     /// Turnable globe instead of the flat map.
     pub globe: bool,
     pub theme: Theme,
@@ -47,6 +49,7 @@ impl Default for Settings {
             show_local: false,
             show_unknown_peers: true,
             animate: None,
+            ping: None,
             globe: false,
             theme: Theme::default(),
         }
