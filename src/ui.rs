@@ -1,6 +1,7 @@
 //! The window: map with arcs, list, details and dialogs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -76,6 +77,23 @@ impl TrafficFilter {
     }
 }
 
+/// Reads "22", "80, 443" or "8000-8100". `None` if it is something else.
+fn parse_ports(text: &str) -> Option<Vec<RangeInclusive<u16>>> {
+    text.split([',', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('-') {
+            Some((from, to)) => Some(from.parse().ok()?..=to.parse().ok()?).filter(|r| !r.is_empty()),
+            None => part.parse().ok().map(|port| port..=port),
+        })
+        .collect()
+}
+
+/// Either end counts: 22 finds the SSH server you use as well as somebody connected to yours. No ports means all.
+fn matches_ports(c: &Connection, ports: &[RangeInclusive<u16>]) -> bool {
+    let has = |port: u16| ports.iter().any(|r| r.contains(&port));
+    ports.is_empty() || has(c.key.local.1) || c.key.remote.is_some_and(|(_, port)| has(port))
+}
+
 /// One line in the list.
 enum Row {
     /// Index of the connection.
@@ -110,6 +128,9 @@ pub struct App {
     error: Option<String>,
     paused_at: Option<Instant>,
     search: String,
+    /// What is typed into the port field, and its meaning. Empty if it is not valid.
+    port_text: String,
+    ports: Vec<RangeInclusive<u16>>,
     program: Option<String>,
     traffic: TrafficFilter,
     sort: Sort,
@@ -146,6 +167,8 @@ impl App {
             error: None,
             paused_at: None,
             search: String::new(),
+            port_text: String::new(),
+            ports: Vec::new(),
             program: None,
             traffic: TrafficFilter::default(),
             sort: Sort::Newest,
@@ -182,9 +205,13 @@ impl App {
         }
     }
 
-    /// Search and program filter.
+    /// Search, port and program filter.
     fn matches(&self, c: &Connection) -> bool {
-        self.program.as_ref().is_none_or(|p| c.program() == p) && matches_search(c, &self.search)
+        self.program.as_ref().is_none_or(|p| c.program() == p) && self.matches_text(c)
+    }
+
+    fn matches_text(&self, c: &Connection) -> bool {
+        matches_search(c, &self.search) && matches_ports(c, &self.ports)
     }
 
     fn visible(&self, c: &Connection) -> bool {
@@ -282,8 +309,9 @@ impl App {
             }
             ui.separator();
             ui.add(
-                TextEdit::singleline(&mut self.search).hint_text("Search program, address, place").desired_width(210.0),
+                TextEdit::singleline(&mut self.search).hint_text("Search program, address, place").desired_width(180.0),
             );
+            self.port_field(ui);
             let mut programs: Vec<&str> =
                 self.connections.iter().filter(|c| self.in_scope(c)).map(Connection::program).collect();
             programs.sort_by_key(|p| p.to_lowercase());
@@ -323,6 +351,30 @@ impl App {
             ui.menu_button("Menu", |ui| self.menu(ui));
         });
         ui.add_space(4.0);
+    }
+
+    fn port_field(&mut self, ui: &mut Ui) {
+        let parsed = parse_ports(&self.port_text);
+        let mut edit = TextEdit::singleline(&mut self.port_text).hint_text("Port").desired_width(62.0);
+        if parsed.is_none() {
+            edit = edit.text_color(Color32::LIGHT_RED);
+        }
+        let mut hint = "Show only these ports, for example 22, or 80,443, or 8000-8100.".to_owned();
+        match &parsed {
+            None => hint += "\nThis is not a port number between 0 and 65535, so it is ignored.",
+            Some(ports) => {
+                for port in ports.iter().filter(|r| r.start() == r.end()).map(|r| *r.start()) {
+                    for transport in [Transport::Tcp, Transport::Udp] {
+                        if let Some((name, _)) = services::port_name(transport, port) {
+                            hint += &format!("\n{port} {}: {name}", transport.label());
+                        }
+                    }
+                }
+            }
+        }
+        ui.add(edit).on_hover_text(hint);
+        // Parse again, the text may just have changed.
+        self.ports = parse_ports(&self.port_text).unwrap_or_default();
     }
 
     fn traffic_menu(&mut self, ui: &mut Ui) {
@@ -454,11 +506,16 @@ impl App {
         let rows = self.rows();
         let connections = rows.iter().filter(|r| matches!(r, Row::Connection(_))).count();
         ui.add_space(4.0);
-        let filtered = !self.search.is_empty() || self.program.is_some() || self.traffic != TrafficFilter::default();
+        let filtered = !self.search.is_empty()
+            || !self.ports.is_empty()
+            || self.program.is_some()
+            || self.traffic != TrafficFilter::default();
         ui.horizontal(|ui| {
             ui.strong(format!("{connections} connection{}", if connections == 1 { "" } else { "s" }));
             if filtered && ui.small_button("Clear filters").clicked() {
                 self.search.clear();
+                self.port_text.clear();
+                self.ports.clear();
                 self.program = None;
                 self.traffic = TrafficFilter::default();
             }
@@ -467,6 +524,24 @@ impl App {
                 ui.selectable_value(&mut self.sort, Sort::Newest, "Newest");
             });
         });
+        // Somebody who filters for SSH is probably looking for the computer next door.
+        let local = |c: &&Connection| {
+            matches!(c.scope, Scope::Local | Scope::Multicast)
+                && c.key.remote.is_some()
+                && c.ended.is_none()
+                && self.matches(c)
+                && self.traffic.allows(c)
+        };
+        let hidden = if self.settings.show_local { 0 } else { self.connections.iter().filter(local).count() };
+        if filtered && hidden > 0 {
+            ui.horizontal(|ui| {
+                ui.colored_label(AMBER, format!("{hidden} more in your local network"));
+                if ui.small_button("Show").clicked() {
+                    self.settings.show_local = true;
+                    self.save();
+                }
+            });
+        }
         ui.separator();
         if rows.is_empty() {
             ui.add_space(20.0);
@@ -939,7 +1014,7 @@ impl App {
             // What the legend itself switches stays listed, otherwise it could not be switched back.
             let allowed = match self.settings.color_by {
                 ColorBy::Protocol => self.matches(c) && self.traffic.transport.is_none_or(|t| t == c.key.transport),
-                ColorBy::Program => matches_search(c, &self.search) && self.traffic.allows(c),
+                ColorBy::Program => self.matches_text(c) && self.traffic.allows(c),
             };
             if c.ended.is_none() && c.key.remote.is_some() && self.in_scope(c) && allowed {
                 let entry = counts.entry(Category::of(c, self.settings.color_by)).or_insert((0, true));
@@ -1330,6 +1405,28 @@ mod tests {
         assert_eq!(duration(Duration::from_secs(59)), "59s");
         assert_eq!(duration(Duration::from_secs(61)), "1m 01s");
         assert_eq!(duration(Duration::from_secs(7260)), "2h 01m");
+    }
+
+    #[test]
+    fn port_filter() {
+        assert_eq!(parse_ports(""), Some(vec![]));
+        assert_eq!(parse_ports(" 22 "), Some(vec![22..=22; 1]));
+        assert_eq!(parse_ports("80, 443,8000-8100,"), Some(vec![80..=80, 443..=443, 8000..=8100]));
+        for wrong in ["ssh", "70000", "-1", "90-80", "1-2-3"] {
+            assert_eq!(parse_ports(wrong), None, "{wrong}");
+        }
+        let all = model::Tracker::default().update(crate::demo::sockets(1), Instant::now(), crate::demo::locate);
+        let programs = |text: &str| {
+            let ports = parse_ports(text).unwrap();
+            let mut found: Vec<_> = all.iter().filter(|c| matches_ports(c, &ports)).map(Connection::program).collect();
+            found.sort_unstable();
+            found
+        };
+        // One address is 192.0.2.20 and one port 27015, neither is port 22 or 27. sshd is an incoming connection.
+        assert_eq!(programs("22"), ["ssh", "sshd"]);
+        assert!(programs("27").is_empty());
+        assert_eq!(programs("22 993"), ["ssh", "sshd", "thunderbird", "thunderbird"]);
+        assert_eq!(programs("").len(), all.len());
     }
 
     #[test]

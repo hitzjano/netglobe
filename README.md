@@ -5,7 +5,7 @@ See live on a world map which program on your PC talks to which server, and lear
 ![netglobe with invented demo data](docs/screenshot.png)
 
 - Arcs from your place to the approximate location of each server. **Solid lines are TCP, dashed lines are UDP**, and every kind of traffic has its own color: HTTPS, QUIC, DNS, mail, calls, VPN and more. You can also color by program.
-- A list with program, PID, address, port, place and duration, with search and filters, for example only HTTPS, only UDP or only one program
+- A list with program, PID, address, port, place and duration, with search and filters, for example only HTTPS, only UDP, only port 22 or only one program
 - Click an arc or a list entry: a short story explains who talks to whom, what the port means, and how long light would need for the distance
 - "How traffic works": six short lessons with pictures, from packets to DNS
 - New connections flash, ended ones fade out, many connections to one place share an arc
