@@ -903,6 +903,8 @@ struct DrawnArc {
     seen: Vec<bool>,
     /// The destination, unless it is behind the globe.
     end: Option<Pos2>,
+    /// Number of connections to this place in all arcs.
+    at_place: usize,
 }
 
 impl DrawnArc {
@@ -937,7 +939,7 @@ impl App {
         let shown = connections.iter().enumerate().filter(|(_, c)| self.visible(c));
         let groups = model::group(shown, self.settings.colors);
         let home = self.home.as_ref().map(|h| (h.lon, h.lat));
-        let arcs: Vec<DrawnArc> = groups
+        let mut arcs: Vec<DrawnArc> = groups
             .into_iter()
             .map(|group| {
                 let to = (group.place.lon, group.place.lat);
@@ -945,9 +947,14 @@ impl App {
                 let end = (end, facing > 0.0);
                 let points = home.map_or_else(|| vec![end, end], |h| camera.arc(rect, h, to, group.lane));
                 let (points, seen) = points.into_iter().unzip();
-                DrawnArc { group, points, seen, end: end.1.then_some(end.0) }
+                DrawnArc { group, points, seen, end: end.1.then_some(end.0), at_place: 0 }
             })
             .collect();
+
+        for same_place in arcs.chunk_by_mut(|a, b| a.group.key.spot == b.group.key.spot) {
+            let count = same_place.iter().map(|a| a.group.members.len()).sum();
+            same_place.iter_mut().for_each(|a| a.at_place = count);
+        }
 
         self.map_labels(&painter, rect, &arcs);
 
@@ -1161,7 +1168,7 @@ impl App {
             }
         }
         painter.add(Shape::mesh(mesh));
-        arrow_heads(painter, arc, size, color, strength);
+        arrow_head(painter, arc, size, color, strength);
         if self.animate() {
             // Different start times, so that the lights do not move in step.
             let shift = f64::from((arc.group.key.spot.0 * 37 + arc.group.key.spot.1 * 17).rem_euclid(100)) / 100.0;
@@ -1198,9 +1205,9 @@ impl App {
     ) {
         for same_place in arcs.chunk_by(|a, b| a.group.key.spot == b.group.key.spot) {
             let Some(end) = same_place[0].end.filter(|e| rect.contains(*e)) else { continue };
-            let count: usize = same_place.iter().map(|a| a.group.members.len()).sum();
+            let count = same_place[0].at_place;
             let color = rgb(same_place[0].group.key.category.color(&self.program_colors));
-            let radius = 3.0 + (count as f32).ln() * 1.3;
+            let radius = dot_radius(count);
             painter.circle(end, radius, color, Stroke::new(1.5, self.back()));
             if self.night() {
                 brackets(painter, end, radius + 6.0);
@@ -1213,8 +1220,13 @@ impl App {
                 label += &milliseconds(time);
             }
             if !label.is_empty() {
-                let at = end + vec2(radius + 3.0, -radius - 1.0);
-                shadowed(painter, self.night(), at, Align2::LEFT_CENTER, &label, 11.5, Color32::from_gray(225));
+                // On the side where no line arrives, otherwise it would cover the arrow head.
+                let points = &same_place[0].points;
+                let from_right = points[points.len() - 2].x > end.x;
+                let (side, align) = if from_right { (-1.0, Align2::RIGHT_CENTER) } else { (1.0, Align2::LEFT_CENTER) };
+                let gap = if self.night() { 10.0 } else { 4.0 };
+                let at = end + vec2(side * (radius + gap), 0.0);
+                shadowed(painter, self.night(), at, align, &label, 11.5, Color32::from_gray(225));
             }
             let is_hovered = hovered.is_some_and(|h| arcs[h].group.key.spot == same_place[0].group.key.spot);
             if is_hovered || self.camera().is_close() {
@@ -1259,9 +1271,11 @@ impl App {
         let mut counts: BTreeMap<Category, (usize, bool)> = BTreeMap::new();
         for c in self.connections.iter() {
             // What the legend itself switches stays listed, otherwise it could not be switched back.
-            let by_side = self.settings.colors == ColorBy::Side;
             let allowed = match self.settings.colors {
-                ColorBy::Side => self.matches(c) && self.traffic.allows_kind(c.kind),
+                // Local connections are only in the list, on the map they would all be the one point of this PC.
+                ColorBy::Side => {
+                    Side::of(c.scope) == Side::External && self.matches(c) && self.traffic.allows_kind(c.kind)
+                }
                 ColorBy::Protocol => {
                     self.matches(c)
                         && self.traffic.allows_side(c)
@@ -1269,11 +1283,7 @@ impl App {
                 }
                 ColorBy::Program => self.matches_text(c) && self.traffic.allows(c),
             };
-            if c.ended.is_none()
-                && c.key.remote.is_some()
-                && (self.in_scope(c) || by_side && c.scope != Scope::Reserved)
-                && allowed
-            {
+            if c.ended.is_none() && c.key.remote.is_some() && self.in_scope(c) && allowed {
                 let entry = counts.entry(Category::of(c, self.settings.colors)).or_insert((0, true));
                 entry.0 += 1;
                 entry.1 &= c.key.transport == Transport::Udp;
@@ -1306,9 +1316,7 @@ impl App {
     fn legend_entry(&mut self, ui: &mut Ui, category: Category, count: usize, udp: bool) {
         let off = match &category {
             Category::Side(side, transport) => {
-                self.traffic.side.is_some_and(|s| s != *side)
-                    || self.traffic.transport.is_some_and(|t| t != *transport)
-                    || (*side == Side::Local && self.traffic.side.is_none() && !self.settings.list_local)
+                self.traffic.side.is_some_and(|s| s != *side) || self.traffic.transport.is_some_and(|t| t != *transport)
             }
             Category::Kind(kind) => !self.traffic.allows_kind(*kind),
             Category::Program(name) => {
@@ -1333,13 +1341,7 @@ impl App {
         let (name, hint) = match &category {
             Category::Side(side, transport) => {
                 both = format!("{} {}", side.label(), transport.label());
-                let hint = match side {
-                    Side::Local => {
-                        "Inside this PC or to devices in your home network. They are in the list, but have no place on the map. Click to show only these, and again to show all."
-                    }
-                    Side::External => "To the internet. Click to show only these, and again to show all.",
-                };
-                (both.as_str(), hint)
+                (both.as_str(), "To the internet. Click to show only these, and again to show all.")
             }
             Category::Kind(kind) => (kind.label(), kind.explanation()),
             Category::Program(Some(name)) => (name.as_str(), "Click to show only this program, and again to show all."),
@@ -1635,32 +1637,47 @@ fn paint_left(painter: &egui::Painter, at: Pos2, job: LayoutJob) {
     painter.galley(at - vec2(0.0, galley.size().y / 2.0), galley, Color32::WHITE);
 }
 
-/// Shows the direction: away from the side that started the connection.
-fn arrow_heads(painter: &egui::Painter, arc: &DrawnArc, size: f32, color: Color32, strength: f32) {
-    let length: f32 = arc.points.windows(2).map(|w| w[0].distance(w[1])).sum();
-    let places: &[f32] = if length < 45.0 {
-        &[]
-    } else if length < 200.0 {
-        &[0.6]
-    } else {
-        &[0.35, 0.75]
-    };
-    for t in places {
-        let index = ((t * (arc.points.len() - 1) as f32) as usize).min(arc.points.len() - 2);
-        if !arc.seen[index] || !arc.seen[index + 1] {
-            continue;
-        }
-        let (from, to) = (arc.points[index], arc.points[index + 1]);
-        let ahead = (to - from).normalized() * if arc.group.only_incoming { -1.0 } else { 1.0 };
-        let head = |size: f32| {
-            let side = ahead.rot90() * size * 0.62;
-            vec![from + ahead * size, from - ahead * size * 0.7 + side, from - ahead * size * 0.7 - side]
-        };
-        let edge = Color32::BLACK.gamma_multiply(0.85 * strength);
-        painter.add(Shape::convex_polygon(head(9.5 * size), edge, Stroke::NONE));
-        let fill = color.lerp_to_gamma(Color32::WHITE, 0.12).gamma_multiply(strength);
-        painter.add(Shape::convex_polygon(head(6.8 * size), fill, Stroke::NONE));
+/// Size of the dot at a place with so many connections.
+fn dot_radius(count: usize) -> f32 {
+    3.0 + (count as f32).ln() * 1.3
+}
+
+/// One arrow head where the line arrives: at the other side, or at this PC if the other side has called.
+fn arrow_head(painter: &egui::Painter, arc: &DrawnArc, size: f32, color: Color32, strength: f32) {
+    let mut way: Vec<Pos2> = arc.points.clone();
+    let mut seen = arc.seen[arc.seen.len() - 1];
+    let mut gap = dot_radius(arc.at_place) + 1.0;
+    if arc.group.only_incoming {
+        way.reverse();
+        seen = arc.seen[0];
+        gap = 6.5;
     }
+    let long = 10.0 * size;
+    let (Some(tip), Some(back)) = (before_end(&way, gap), before_end(&way, gap + long)) else { return };
+    if !seen {
+        return;
+    }
+    let ahead = (tip - back).normalized();
+    let head = |grow: f32| {
+        let (tip, back) = (tip + ahead * grow * 1.4, back - ahead * grow);
+        let side = ahead.rot90() * (4.4 * size + grow);
+        vec![tip, back + side, back - side]
+    };
+    painter.add(Shape::convex_polygon(head(1.6), Color32::BLACK.gamma_multiply(0.85 * strength), Stroke::NONE));
+    let fill = color.lerp_to_gamma(Color32::WHITE, 0.12).gamma_multiply(strength);
+    painter.add(Shape::convex_polygon(head(0.0), fill, Stroke::NONE));
+}
+
+/// The point of the line that is `distance` away from its end, `None` if the line is too short.
+fn before_end(points: &[Pos2], mut distance: f32) -> Option<Pos2> {
+    for pair in points.windows(2).rev() {
+        let length = pair[0].distance(pair[1]);
+        if length >= distance && length > 0.0 {
+            return Some(pair[1].lerp(pair[0], distance / length));
+        }
+        distance -= length;
+    }
+    None
 }
 
 fn mono(size: f32) -> FontId {
@@ -1800,6 +1817,15 @@ mod tests {
         let tcp = count(&filter);
         filter.transport = Some(Transport::Udp);
         assert_eq!(tcp + count(&filter), all.len());
+    }
+
+    #[test]
+    fn arrow_position() {
+        let points = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 4.0)];
+        assert_eq!(before_end(&points, 3.0), Some(pos2(10.0, 1.0)));
+        assert_eq!(before_end(&points, 9.0), Some(pos2(5.0, 0.0)));
+        assert_eq!(before_end(&points, 15.0), None);
+        assert_eq!(before_end(&[pos2(1.0, 1.0); 2], 1.0), None);
     }
 
     #[test]
