@@ -71,7 +71,7 @@ Add `--purge` or `-Purge` to also delete your settings and the location database
 
 ## Resource use
 
-Measured with version 0.1.0 in two virtual machines **without a graphics card**, where the processor has to draw everything. CPU is the share of the whole machine, as in the Windows Task Manager.
+Measured shortly before version 0.1.0 in two virtual machines **without a graphics card**, where the processor has to draw everything. CPU is the share of the whole machine, as in the Windows Task Manager.
 
 | | Windows 11, 4 threads | Debian 13, 2 threads |
 |---|---|---|
