@@ -908,21 +908,10 @@ struct DrawnArc {
 }
 
 impl DrawnArc {
-    /// The parts of the line in front of the globe.
-    fn parts(&self) -> impl Iterator<Item = &[Pos2]> {
-        let mut start = 0;
-        self.seen.chunk_by(|a, b| a == b).filter_map(move |run| {
-            let from = start;
-            start += run.len();
-            let part = &self.points[from..start];
-            (run[0] && part.len() > 1).then_some(part)
-        })
-    }
-
     fn distance(&self, p: Pos2) -> f32 {
         // The end point is a better target than the line, because all lines meet at home.
         let end = self.end.map_or(f32::INFINITY, |e| e.distance(p) - 4.0);
-        self.parts().map(|part| projection::distance_to(part, p)).fold(end, f32::min)
+        visible_parts(&self.points, &self.seen).map(|part| projection::distance_to(part, p)).fold(end, f32::min)
     }
 }
 
@@ -1155,7 +1144,8 @@ impl App {
         let size = 1.0 + (arc.group.members.len() as f32).ln() * 0.12 + if highlighted { 0.5 } else { 0.0 };
         let look = laser::Look { size, opacity: strength, glow: 1.0 + glow, on_bright: night };
         let mut mesh = egui::Mesh::default();
-        for part in arc.parts() {
+        let (points, seen, head) = line_and_head(arc, size);
+        for part in visible_parts(&points, &seen) {
             let line: Vec<laser::Point> = part.iter().map(|p| (*p, color)).collect();
             if arc.group.only_udp {
                 // UDP: separate packets that hurry along.
@@ -1168,7 +1158,9 @@ impl App {
             }
         }
         painter.add(Shape::mesh(mesh));
-        arrow_head(painter, arc, size, color, strength);
+        if let Some(head) = head {
+            arrow_head(painter, head, size, color, strength);
+        }
         if self.animate() {
             // Different start times, so that the lights do not move in step.
             let shift = f64::from((arc.group.key.spot.0 * 37 + arc.group.key.spot.1 * 17).rem_euclid(100)) / 100.0;
@@ -1642,21 +1634,45 @@ fn dot_radius(count: usize) -> f32 {
     3.0 + (count as f32).ln() * 1.3
 }
 
-/// One arrow head where the line arrives: at the other side, or at this PC if the other side has called.
-fn arrow_head(painter: &egui::Painter, arc: &DrawnArc, size: f32, color: Color32, strength: f32) {
-    let mut way: Vec<Pos2> = arc.points.clone();
-    let mut seen = arc.seen[arc.seen.len() - 1];
+/// The parts of a line in front of the globe.
+fn visible_parts<'a>(points: &'a [Pos2], seen: &'a [bool]) -> impl Iterator<Item = &'a [Pos2]> {
+    let mut start = 0;
+    seen.chunk_by(|a, b| a == b).filter_map(move |run| {
+        let from = start;
+        start += run.len();
+        let part = &points[from..start];
+        (run[0] && part.len() > 1).then_some(part)
+    })
+}
+
+/// The line up to its arrow head, and the tip and the back of that. The head is where the line arrives: at the other
+/// side, or at this PC if the other side has called.
+fn line_and_head(arc: &DrawnArc, size: f32) -> (Vec<Pos2>, Vec<bool>, Option<(Pos2, Pos2)>) {
+    let (mut points, mut seen) = (arc.points.clone(), arc.seen.clone());
     let mut gap = dot_radius(arc.at_place) + 1.0;
     if arc.group.only_incoming {
-        way.reverse();
-        seen = arc.seen[0];
+        points.reverse();
+        seen.reverse();
         gap = 6.5;
     }
     let long = 10.0 * size;
-    let (Some(tip), Some(back)) = (before_end(&way, gap), before_end(&way, gap + long)) else { return };
-    if !seen {
-        return;
+    let mut head = None;
+    if seen[seen.len() - 1]
+        && let (Some((_, tip)), Some((index, back))) = (before_end(&points, gap), before_end(&points, gap + long))
+    {
+        head = Some((tip, back));
+        points.truncate(index + 1);
+        points.push(back);
+        seen.truncate(points.len());
     }
+    if arc.group.only_incoming {
+        points.reverse();
+        seen.reverse();
+    }
+    (points, seen, head)
+}
+
+fn arrow_head(painter: &egui::Painter, (tip, back): (Pos2, Pos2), size: f32, color: Color32, strength: f32) {
     let ahead = (tip - back).normalized();
     let head = |grow: f32| {
         let (tip, back) = (tip + ahead * grow * 1.4, back - ahead * grow);
@@ -1668,12 +1684,13 @@ fn arrow_head(painter: &egui::Painter, arc: &DrawnArc, size: f32, color: Color32
     painter.add(Shape::convex_polygon(head(0.0), fill, Stroke::NONE));
 }
 
-/// The point of the line that is `distance` away from its end, `None` if the line is too short.
-fn before_end(points: &[Pos2], mut distance: f32) -> Option<Pos2> {
-    for pair in points.windows(2).rev() {
+/// The point of the line that is `distance` away from its end, and the index of the corner before it. `None` if the
+/// line is too short.
+fn before_end(points: &[Pos2], mut distance: f32) -> Option<(usize, Pos2)> {
+    for (index, pair) in points.windows(2).enumerate().rev() {
         let length = pair[0].distance(pair[1]);
         if length >= distance && length > 0.0 {
-            return Some(pair[1].lerp(pair[0], distance / length));
+            return Some((index, pair[1].lerp(pair[0], distance / length)));
         }
         distance -= length;
     }
@@ -1822,8 +1839,8 @@ mod tests {
     #[test]
     fn arrow_position() {
         let points = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 4.0)];
-        assert_eq!(before_end(&points, 3.0), Some(pos2(10.0, 1.0)));
-        assert_eq!(before_end(&points, 9.0), Some(pos2(5.0, 0.0)));
+        assert_eq!(before_end(&points, 3.0), Some((1, pos2(10.0, 1.0))));
+        assert_eq!(before_end(&points, 9.0), Some((0, pos2(5.0, 0.0))));
         assert_eq!(before_end(&points, 15.0), None);
         assert_eq!(before_end(&[pos2(1.0, 1.0); 2], 1.0), None);
     }
